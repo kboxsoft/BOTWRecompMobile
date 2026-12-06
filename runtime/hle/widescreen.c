@@ -22,6 +22,13 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "../nvn/backend.h"
+
+#if !PLAT_TOUCH
+// The on-screen controls' minimap lift (ui/touch_controls.mm); absent on the desktop.
+bool touch_hud_top(void) { return false; }
+#endif
+
 #include "../framepace.h"
 #include "../hle.h"
 #include "../rt.h"
@@ -78,10 +85,9 @@ bool widescreen_narrow_vert_plus(void) { return widescreen_allowed() && shape_ve
 // doesn't, an edge on each side - nor on loading screens: those keep 16:9 proportions via layout scaling and the HUD
 // stays put (widescreen_hud_shift / widescreen_hud_anchor).
 static bool in_world(void) {
-    extern uint64_t vk_scene_frame(void);
     extern uint64_t renderer_present_count(void);
     if (framepace_on_title()) return false;
-    uint64_t seen = vk_scene_frame(), now = renderer_present_count();
+    uint64_t seen = gfx_scene_frame(), now = renderer_present_count();
     return seen && ((now <= seen || now - seen < 20) || framepace_in_menu());
 }
 
@@ -383,13 +389,12 @@ bool widescreen_ui_centred(void) { return ui_centred_wide(load_wide()); }
 // 8 frames weren't enough)
 bool widescreen_in_menu(void) {
     extern uint64_t renderer_present_count(void);
-    extern uint64_t vk_scene_frame(void);
     uint64_t now = renderer_present_count();
     // The UI screen stack alone (not paused) with the world drawn this frame, off the title: a popup over the game - an item
     // pickup - not a menu page (those don't draw the 3D scene). Counted as a menu, the hearts and minimap jumped to their
     // 16:9 positions for the popup's duration, then back to the edges (#620). LARECOMP_MENU_POPUP_IS_MENU=1: the old way.
     extern bool framepace_menu_screens_only(void);
-    bool popup = framepace_menu_screens_only() && !framepace_on_title() && vk_scene_frame() + 1 >= now && !ENV("LARECOMP_MENU_POPUP_IS_MENU");
+    bool popup = framepace_menu_screens_only() && !framepace_on_title() && gfx_scene_frame() + 1 >= now && !ENV("LARECOMP_MENU_POPUP_IS_MENU");
     if (framepace_in_menu() && !popup) atomic_store_explicit(&menu_last, now + 1, memory_order_release);
     if (ENV("LARECOMP_LOG_MENU")) {  // (a test: per frame, the game's menu flag and whether the world was drawn)
         static _Atomic uint64_t logged;
@@ -397,14 +402,14 @@ bool widescreen_in_menu(void) {
         if (now != prev && atomic_compare_exchange_strong_explicit(&logged, &prev, now, memory_order_relaxed,
                                                                    memory_order_relaxed))
             LOG("[widescreen] frame %llu: menu %d, world drawn at %llu\n", (unsigned long long)now, framepace_in_menu(),
-                (unsigned long long)vk_scene_frame());
+                (unsigned long long)gfx_scene_frame());
     }
     uint64_t last = atomic_load_explicit(&menu_last, memory_order_acquire);
     if (!last || now >= last + 30) return false;
     // The world drawn again since: the menu has closed, not turned a page (its pages don't draw the 3D scene). Waiting
     // the whole 30 frames, the HUD sat in the 16:9 middle for a second after each pause, then jumped out to the edges
     // (#261, #259). LARECOMP_MENU_WAIT_FULL=1: the old wait.
-    if (!ENV("LARECOMP_MENU_WAIT_FULL") && vk_scene_frame() >= last) return false;
+    if (!ENV("LARECOMP_MENU_WAIT_FULL") && gfx_scene_frame() >= last) return false;
     return true;
 }
 

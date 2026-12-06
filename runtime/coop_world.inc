@@ -99,7 +99,7 @@ static uint32_t load_count;  // loads seen (a change: one starts)
 static bool load_on;         // one is going on
 static void load_frame(void) {
     extern uint32_t fs_save_loads(void);
-    extern uint64_t vk_scene_frame(void), renderer_present_count(void);
+    extern uint64_t gfx_scene_frame(void), renderer_present_count(void);
     static uint64_t read_ns, back_ns;
     static bool away;
     uint64_t now = plat_now_ns();
@@ -117,7 +117,7 @@ static void load_frame(void) {
         load_count = loads, load_on = true, read_ns = now, back_ns = 0, away = false;
     }
     if (!load_on) return;
-    uint64_t seen = vk_scene_frame(), frame = renderer_present_count();
+    uint64_t seen = gfx_scene_frame(), frame = renderer_present_count();
     bool scene = seen && frame - seen < 20;
     if (!away) {
         if (!seen || frame - seen >= LOAD_AWAY_FRAMES) away = true;

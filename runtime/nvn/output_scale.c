@@ -18,6 +18,7 @@
 #include "../hle.h"
 #include "../settings.h"
 #include "output_scale.h"
+#include "backend.h"
 #include "../framepace.h"
 
 #define MAX_TEX 16384.0
@@ -115,8 +116,7 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         // Auto with RAM saving on (vulkan/exec.c vk_low_ram - the weak devices): 720. On a Galaxy Tab A9+ (Adreno 619,
         // 1920x1200) the scene's upscale and the final image's passes at 1080 lines took ~23 of the frame's ~74 ms of
         // GPU; 720 lines: 13.2 -> 14.7 fps in the world (2026-11-14)
-        extern bool vk_low_ram(void);
-        double auto_lines = vk_low_ram() ? 720 : 1080;
+        double auto_lines = gfx_low_ram() ? 720 : 1080;
         double out_lines = env_lines > 0 ? env_lines : out_auto ? auto_lines : g_settings.out_lines;
         if (out_lines > 0 && sy * 1080.0 > out_lines) { double k = out_lines / (sy * 1080.0); sx *= k; sy *= k; }
     }

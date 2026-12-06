@@ -363,6 +363,7 @@ void input_handle_event(const SDL_Event *e) {
 // MINUS,LEFT,UP,RIGHT,DOWN, or STICK_UP/DOWN/LEFT/RIGHT, RSTICK_UP/DOWN/LEFT/RIGHT, STICK_<degrees>: full tilt at
 // that angle, 0 = right, 90 = up).
 static _Atomic uint64_t script_buttons;
+static _Atomic uint64_t g_input_frame;  // the presented frame input_frame() last ran for (LARECOMP_LOG_INPUT)
 static _Atomic int32_t script_lx, script_ly, script_rx, script_ry;
 
 // Tests of the bindings, through them like a real player:
@@ -518,7 +519,9 @@ static void host_test_frame(uint64_t frame) {
 static uint64_t g_pad_obj;
 volatile int g_inject_plus;  // frames to hold Plus for the game (movie.c: A/B skip a skippable movie)
 RT_ON_RESET(input_reboot_reset) { g_pad_obj = 0; g_inject_plus = 0; }  // (reboot: the controller object was guest memory)
+
 void input_frame(uint64_t frame) {
+    g_input_frame = frame;
     if (g_pad_obj && getenv("LARECOMP_DUMP_PAD") && frame % 600 == 0) {
         const uint8_t *m = (const uint8_t *)(uintptr_t)(g_pad_obj - 0x98);
         LOG("[pad] mgr %llx 4e0=%u 4e4=%u 4e8=%u 548=%#x 54c..=%02x %02x %02x 56c=%02x\n", g_pad_obj - 0x98,
@@ -555,6 +558,12 @@ void input_frame(uint64_t frame) {
     for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
         unsigned long start = 0, len = 10;
         char name[32] = "";
+        // frame:shot:<name> (lowercase: the button names above are uppercase). test_push saves build/<name>.png.
+        char shot_name[64] = "";
+        if (sscanf(tok, "%lu:shot:%63[A-Za-z0-9_]", &start, shot_name) == 2) {
+            test_push(frame, start, 1, "shot", shot_name);
+            continue;
+        }
         if (sscanf(tok, "%lu:%31[A-Z_0-9]:%lu", &start, name, &len) < 2) continue;
         if (frame < start || frame >= start + len) continue;
         if (!strcmp(name, "STICK_UP")) ly = 32767;
@@ -576,6 +585,8 @@ void input_frame(uint64_t frame) {
     script_ly = ly;
     script_rx = rx;
     script_ry = ry;
+    if (getenv("LARECOMP_LOG_INPUT") && (lx || ly) && (frame % 60) == 0)
+        LOG("[input] script frame %llu stick %d/%d\n", (unsigned long long)frame, lx, ly);
 }
 
 extern bool coop_session_hold(void);    // coop_session.c
@@ -644,6 +655,10 @@ static void fill_state(Cpu *c) {
     static uint64_t last_b;
     if (b != last_b && getenv("LARECOMP_INPUT")) LOG("[input] id %#x buttons %#llx (sampling %lld, lr %llx)\n", id, (unsigned long long)b, (long long)sampling, c->x[30]);
     last_b = b;
+    static int log_stick = -1;
+    if (log_stick < 0) log_stick = getenv("LARECOMP_LOG_INPUT") != NULL;
+    if (log_stick && (sampling % 120) == 1)
+        LOG("[input] stick %d/%d (script %d/%d pad %d/%d menu %d frame %llu)\n", lx, ly, script_lx, script_ly, pad_lx, pad_ly, menu, (unsigned long long)g_input_frame);
     *(int32_t *)(s + 16) = lx;
     *(int32_t *)(s + 20) = ly;
     *(int32_t *)(s + 24) = rx;

@@ -13,6 +13,16 @@
 
 #include "../hle.h"
 
+// Darwin's setjmp/longjmp save and restore the signal mask (a syscall each way); these host slots only need the
+// registers. _setjmp/_longjmp are the POSIX/BSD equivalents with no mask (docs section 3.3 #6).
+#if defined(__APPLE__)
+#define RT_SETJMP(b) _setjmp(b)
+#define RT_LONGJMP(b, v) _longjmp(b, v)
+#else
+#define RT_SETJMP(b) setjmp(b)
+#define RT_LONGJMP(b, v) longjmp(b, v)
+#endif
+
 #define SLOTS 32
 typedef struct {
     uint64_t gbuf;  // guest jmp_buf (0: free)
@@ -52,5 +62,5 @@ void hle_longjmp(Cpu *c) {
     c->sp = s->gsp;
     for (int r = 8; r <= 15; r++) c->v[r] = LD64(gbuf + 0x70 + 8 * (r - 8));  // (ldp d: upper half zeroed)
     c->x[0] = val ? val : 1;
-    longjmp(s->hb, 1);
+    RT_LONGJMP(s->hb, 1);
 }

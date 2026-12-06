@@ -43,7 +43,7 @@ def setjmp_call(t, ret):
     longjmp returns to, so the call gets a host setjmp in the C function of the caller (runtime/hle/setjmp.c):
     the guest longjmp (HLE) restores the registers the guest setjmp saved and jumps back here with x0 set."""
     return (f'{{ jmp_buf *hb_ = rt_setjmp_slot(c, c->x[0]); '
-            f'if (!setjmp(*hb_)) {{ c->x[30] = {gaddr(ret)}; {fname(t)}(c); }} }}')
+            f'if (!BOTW_SETJMP(*hb_)) {{ c->x[30] = {gaddr(ret)}; {fname(t)}(c); }} }}')
 
 
 def sanitize(sym):
@@ -687,7 +687,9 @@ def generate(name, nso, base, outdir, opts):
         if opts.dyn_base:
             text += ['extern __attribute__((visibility("hidden"))) uint64_t botwgame_gb;\n']
         if any('rt_setjmp_slot(' in l for l in body):
-            text += ['#include <setjmp.h>\njmp_buf *rt_setjmp_slot(Cpu *c, uint64_t gbuf);\n']
+            text += ['#include <setjmp.h>\njmp_buf *rt_setjmp_slot(Cpu *c, uint64_t gbuf);\n'
+                     '#if defined(__APPLE__)\n#define BOTW_SETJMP(b) _setjmp(b)\n'
+                     '#else\n#define BOTW_SETJMP(b) setjmp(b)\n#endif\n']
         text += [f'void {fname(r)}(Cpu *c);\n' for r in sorted(refs)]
         text += [f'void {sanitize(hle[a])}(Cpu *c);\n' for a in sorted(set(hle) & set(fns))]
         text += ['\n'.join(body), '\n']

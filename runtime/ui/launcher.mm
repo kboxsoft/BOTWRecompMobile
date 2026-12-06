@@ -1868,6 +1868,7 @@ static void switch_to_version(int v) {
 // setup of 1.8.2 from 1.9.0's page with Native chosen restarted into 1.8.2's - or a copy of 1.0.0's - with Recompiled,
 // and the start screen asked to build the game code the setup had just skipped (players' reports, 2026-10-28)
 static void carry_game_code(int version) {
+#if BOTW_NATIVE_EXEC
     char vr[1024], main_root[1024];
     if (!rt_version_root(version, vr, sizeof vr) || !rt_version_root(100, main_root, sizeof main_root)) return;
     std::string path = std::string(vr) + "/botwrecompandroid.ini", text, line;
@@ -1886,6 +1887,9 @@ static void carry_game_code(int version) {
     text += std::string("native_code = ") + (g_settings.native_code ? "1" : "0") + "\n";
     f = fopen(path.c_str(), "wb");
     if (f) fputs(text.c_str(), f), fclose(f);
+#else
+    (void)version;  // (the setting does not exist off Android: BOTW_NATIVE_EXEC=0)
+#endif
 }
 
 // The Game Files page's game versions: the one running, the others set up (choosing one starts the app again in it),
@@ -1909,7 +1913,10 @@ static void version_rows(bool busy, bool focus) {
                                         "one starts BOTWRecompAndroid again with it.");
         if (busy || g_switching_to || (!set_up && v != cur)) opt_disable_next();
         if (opt_radio(label.c_str(), v == cur, desc.c_str()) && v != cur && set_up) switch_to_version(v);
-        if (focus && v == cur) ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+        if (focus && v == cur) {  // (a skipped window submits no item: no id to focus)
+            ImGuiID id = ImGui::GetItemID();
+            if (id) ImGui::SetFocusID(id, ImGui::GetCurrentWindow());
+        }
     }
 }
 
@@ -2761,6 +2768,7 @@ extern "C" void launcher_run(const char *root) {
     if (!io.Fonts->Build()) {  // (a font ImGui couldn't read left the atlas empty: its upload crashed - ImGui's own font)
         fprintf(stderr, "[ui] the start screen's fonts didn't build: ImGui's default font instead\n");
         io.Fonts->Clear();
+        ui::forget_context(ctx);  // Karla face* were into the cleared atlas
         g_font_small = g_font_menu = g_font_title = io.Fonts->AddFontDefault();
     }
     ImGuiStyle &st = ImGui::GetStyle();
@@ -3168,7 +3176,7 @@ extern "C" void launcher_run(const char *root) {
                 version_rows(busy, focus_first > 0 && focus_first--);
                 // the folder: this version's files when they aren't set up, else another version's (or this one's again)
                 opt_section("Your copy of the game");
-#ifdef __ANDROID__
+#if BOTW_NATIVE_EXEC
                 {   // how the game's code runs - chosen before the folder (picking it sets the game up at once): built
                     // from the files (recompiled) or the game's own on the CPU (native: no build; runtime/native.c)
                     static const char *const modes[] = {"Recompiled", "Native (experimental)"};
@@ -3479,6 +3487,7 @@ extern "C" void launcher_run(const char *root) {
     vk_imgui_backend_shutdown();
 #endif
     ImGui_ImplSDL3_Shutdown();
+    ui::forget_context(ctx);  // drop Karla face* before the atlas dies (Esc menu UAF otherwise)
     ImGui::DestroyContext(ctx);
     ImGui::SetCurrentContext(prev_ctx);
     g_bg = 0;

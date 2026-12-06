@@ -1,4 +1,8 @@
 // A small Horizon kernel: handles, threads, synchronization, memory, and the SVC dispatcher.
+#if defined(__APPLE__)
+#define _XOPEN_SOURCE 700    // ucontext_t for the freeze watchdog's SIGUSR2 handler (Darwin hides it otherwise)
+#define _DARWIN_C_SOURCE 1   // ... and Darwin's pthread_cond_timedwait_relative_np / pthread_threadid_np / arc4random
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -6,6 +10,16 @@
 
 #include "hle.h"
 #include "kernel.h"
+
+// Darwin's setjmp/longjmp save and restore the signal mask (a sigprocmask syscall each way). The reboot/unwind path
+// here and the generated game code's setjmp slots need only the registers: _setjmp/_longjmp on Apple.
+#if defined(__APPLE__)
+#define RT_SETJMP(b) _setjmp(b)
+#define RT_LONGJMP(b, v) _longjmp(b, v)
+#else
+#define RT_SETJMP(b) setjmp(b)
+#define RT_LONGJMP(b, v) longjmp(b, v)
+#endif
 
 // ------------------------------------------------------------------ results
 #undef R_OK
@@ -100,8 +114,13 @@ static void kcond_init(pthread_cond_t *c) {
     pthread_cond_init(c, &a);
     pthread_condattr_destroy(&a);
 }
+#elif defined(__APPLE__)
+// macOS has no pthread_condattr_setclock, but its pthread_cond_timedwait_relative_np takes a relative timeout - the
+// same monotonic behaviour (kwait), and no NTP / time-zone change can stretch a 100 ms sleep into minutes.
+#define KCLOCK CLOCK_MONOTONIC
+static void kcond_init(pthread_cond_t *c) { pthread_cond_init(c, NULL); }
 #else
-#define KCLOCK CLOCK_REALTIME  // (macOS: no pthread_condattr_setclock)
+#define KCLOCK CLOCK_REALTIME
 static void kcond_init(pthread_cond_t *c) { pthread_cond_init(c, NULL); }
 #endif
 
@@ -126,7 +145,17 @@ static bool kwait(int64_t timeout_ns, const struct timespec *ts) {
     uint64_t t0 = plat_now_ns();
     bool r = true;
     if (timeout_ns < 0) pthread_cond_wait(cv, &g_klock);
+#if defined(__APPLE__)
+    else {
+        // (the absolute deadline `ts` is still computed by the callers: unused here, the Darwin call takes a relative
+        // timeout, counted on the monotonic clock as the kernel's waits are)
+        struct timespec rel = {(time_t)(timeout_ns / 1000000000), (long)(timeout_ns % 1000000000)};
+        r = pthread_cond_timedwait_relative_np(cv, &g_klock, &rel) == 0;
+        (void)ts;
+    }
+#else
     else r = pthread_cond_timedwait(cv, &g_klock, ts) == 0;
+#endif
     g_blocked_ns += plat_now_ns() - t0;
     return r;
 }
@@ -136,7 +165,7 @@ typedef struct { uint64_t addr, size; uint32_t type, perm; } Region;
 static Region regions[1024];
 static int nregions;
 static uint64_t heap_size;
-#ifdef __ANDROID__
+#if LARECOMP_DYN_BASE
 static uint64_t tls_next;  // (TLS_BASE moves with the window: kernel_init sets it)
 #else
 static uint64_t tls_next = TLS_BASE;
@@ -215,11 +244,13 @@ volatile int g_rt_unwind;
 static KThread *g_threads;  // every thread of this boot (g_klock)
 
 void rt_unwind_point(void) {
-    if (__builtin_expect(g_rt_unwind, 0) && t_cur) longjmp(t_cur->unwind, 1);
+    if (__builtin_expect(g_rt_unwind, 0) && t_cur) RT_LONGJMP(t_cur->unwind, 1);
 }
 
-#ifdef __ANDROID__
+#if BOTW_CORE_TURNS
 // ---- core 0, one thread at a time (LARECOMP_NO_CORE0=1: off)
+// Android, macOS and iOS: the game's own job/effect code depends on the Switch's "one thread per core at a time"
+// semantics (docs/APPLE-PORT-PLAN.md 3.1 BOTW_CORE_TURNS). LARECOMP_CORE_LOCKS is the Android-tuned diagnostic knob.
 // On the Switch the threads of one core take turns: one runs until it blocks in the kernel (a wait, a sleep, a yield,
 // an IPC request), and only then does another of that core run. The game relies on it. Its job workers are created
 // for the main thread's core (core -2: the process's, 0) at the main thread's priority, so to the main thread a
@@ -449,11 +480,28 @@ void kernel_blocking_end(void) {
 #include <ucontext.h>
 #define C0_FRAMES 16
 static struct { volatile uint64_t seq; uint64_t pc, lr, sp, fp, frames[C0_FRAMES]; int nframes; } c0_where;
+// Host thread id for logs: Bionic's pthread_gettid_np, Darwin's pthread_threadid_np (64-bit, truncated in the log).
+static unsigned long host_tid(pthread_t h) {
+#if defined(__APPLE__)
+    uint64_t tid = 0;
+    pthread_threadid_np(h, &tid);
+    return (unsigned long)tid;
+#else
+    return (unsigned long)pthread_gettid_np(h);
+#endif
+}
+
 static void c0_where_handler(int sig, siginfo_t *si, void *ctx) {
     (void)sig, (void)si;
     ucontext_t *uc = ctx;
+#if defined(__APPLE__)
+    uint64_t sp = uc->uc_mcontext->__ss.__sp, fp = uc->uc_mcontext->__ss.__fp;
+    c0_where.pc = uc->uc_mcontext->__ss.__pc, c0_where.lr = uc->uc_mcontext->__ss.__lr;
+#else
     uint64_t sp = uc->uc_mcontext.sp, fp = uc->uc_mcontext.regs[29];
-    c0_where.pc = uc->uc_mcontext.pc, c0_where.lr = uc->uc_mcontext.regs[30], c0_where.sp = sp, c0_where.fp = fp;
+    c0_where.pc = uc->uc_mcontext.pc, c0_where.lr = uc->uc_mcontext.regs[30];
+#endif
+    c0_where.sp = sp, c0_where.fp = fp;
     int n = 0;
     // (the frame-pointer chain: [fp] = caller's fp, [fp+8] = return address; only inside this stack, upwards)
     for (uint64_t f = fp; n < C0_FRAMES && f >= sp && f < sp + (8u << 20) && !(f & 7); n++) {
@@ -505,7 +553,7 @@ void kernel_log_stuck_stacks(void (*fmt)(char *out, size_t cap, uint64_t a)) {
         }
         char a[200], b[200];
         fmt(a, sizeof a, pc), fmt(b, sizeof b, lr);
-        LOG("[watchdog]   t%llu (host tid %d) is at pc %s, lr %s\n", (unsigned long long)t->id, (int)pthread_gettid_np(t->host),
+        LOG("[watchdog]   t%llu (host tid %lu) is at pc %s, lr %s\n", (unsigned long long)t->id, host_tid(t->host),
             a, b);
         for (int i = 0; i < nf; i++) {
             fmt(a, sizeof a, fr[i]);
@@ -544,22 +592,25 @@ static bool thread_where(KThread *h, uint64_t *pc, uint64_t *lr, uint64_t *frame
 static void *thread_main(void *arg) {
     KThread *t = arg;
     t_cur = t;
+#if defined(__APPLE__)
+    plat_thread_guest(t->prio);  // (the Mac's QoS classes: frame-critical threads on the performance cores)
+#endif
 #ifdef __ANDROID__
     plat_thread_unpin();  // (not the presenting thread's fast cores: platform.h)
 #endif
     crash_handler_install();
     rt_set_fpcr(0);
-#ifdef __ANDROID__
-    if (!setjmp(t->unwind)) {
+#if BOTW_CORE_TURNS
+    if (!RT_SETJMP(t->unwind)) {
         core0_acquire(t);
         rt_unwind_point();
         guest_call(&t->cpu, t->entry);
     }
     core0_release(t);
-    native_thread_end();
 #else
-    if (!setjmp(t->unwind)) guest_call(&t->cpu, t->entry);
+    if (!RT_SETJMP(t->unwind)) guest_call(&t->cpu, t->entry);
 #endif
+    native_thread_end();
     pthread_mutex_lock(&g_klock);
     t->finished = true;
     kernel_signal(&t->obj);
@@ -604,11 +655,11 @@ static uint32_t thread_set_core_mask(KThread *t, int ideal, uint64_t mask) {
         if (!(mask & (1ull << core))) core = ideal >= 0 ? ideal : __builtin_ctzll(mask);
         t->ideal_core = ideal;
         t->core_mask = mask;
-#ifdef __ANDROID__
+#if BOTW_CORE_TURNS
         pthread_mutex_lock(&c0_m);
 #endif
         __atomic_store_n(&t->core, core, __ATOMIC_RELEASE);
-#ifdef __ANDROID__
+#if BOTW_CORE_TURNS
         if (core != old_core && t->started && c0_on && !t->core0_evicted) {
             __atomic_store_n(&t->core0_evicted, true, __ATOMIC_RELEASE);
             if (c0_nevicted++ == 0) __atomic_fetch_or(&g_fnprof, 2, __ATOMIC_SEQ_CST);
@@ -623,7 +674,7 @@ static uint32_t thread_set_core_mask(KThread *t, int ideal, uint64_t mask) {
 static void thread_start(KThread *t) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 256ull << 20);  // guest recursion runs on the host stack
+    pthread_attr_setstacksize(&attr, BOTW_HOST_THREAD_STACK);  // guest recursion runs on the host stack
     t->started = true;
     pthread_create(&t->host, &attr, thread_main, t);
     pthread_attr_destroy(&attr);
@@ -700,8 +751,8 @@ static uint32_t block_current(int64_t timeout_ns) {
     struct timespec ts;
     if (timeout_ns >= 0) deadline(&ts, timeout_ns);
     waitlist_add(t);
-#ifdef __ANDROID__
-    int kind0 = t->wait_kind;
+    int kind0 = t->wait_kind;  // (the wait may move on: a condvar's thread takes its mutex; kernel_log's race fix below)
+#if BOTW_BACKEND_VULKAN
     {   // LARECOMP_KWAIT_SPIN_US=<us>: a short wait first without sleeping (the kernel lock let go meanwhile) - the
         // main thread hands work to its job workers and waits for their results many times a frame, each wake-up a
         // futex and maybe a sleeping core brought back. A/B in one run (LARECOMP_AB=<n>:kspin), 1.9.0 with FSR 1 +
@@ -731,7 +782,6 @@ static uint32_t block_current(int64_t timeout_ns) {
         // and arbiter waits too: ArbitrateLock's caller then went on as if it held the lock (peanuts-native
         // hle_thread.c applies it to WaitSynchronization only, as here now))
         if (!kwait(timeout_ns, &ts)) {
-#ifdef __ANDROID__
             // the wait ended while the timeout fired: a waker got there first (woken: wait_kind is NONE and the
             // loop ends with its result - a condition variable's thread may own the mutex by now) or moved it on
             // (a condition variable's thread signalled, now waiting for its mutex: no timeout for that part)
@@ -739,7 +789,6 @@ static uint32_t block_current(int64_t timeout_ns) {
                 timeout_ns = -1;
                 continue;
             }
-#endif
             t->wait_kind = WAIT_NONE;
             t->wait_result = R_TIMEOUT;
             break;
@@ -775,11 +824,9 @@ static uint32_t svc_arbitrate_unlock(uint64_t addr) {
 static uint32_t svc_wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t tag, int64_t timeout) {
     pthread_mutex_lock(&g_klock);
     KThread *t = t_cur;
-#ifdef __ANDROID__
     // the key says "waiters" before the mutex goes: once it's released, a thread that takes it, changes the state
     // and checks the key must see this waiter (else it skips the signal and the wakeup is lost)
     __atomic_store_n(u32p(key), 1, __ATOMIC_SEQ_CST);
-#endif
     mutex_release(mutex);
     t->wait_kind = WAIT_CONDVAR;
     t->wait_addr = key;
@@ -841,13 +888,9 @@ static uint32_t svc_wait_for_address(uint64_t addr, uint32_t type, int32_t value
     if (type == ARB_WAIT_LESS) wait = cur < value;
     else if (type == ARB_DEC_WAIT_LESS) {
         wait = cur < value;
-#ifdef __ANDROID__
         while (wait && !__atomic_compare_exchange_n(u32p(addr), (uint32_t *)&cur, (uint32_t)(cur - 1), false,
                                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
             wait = cur < value;  // (cur reloaded by the failed exchange)
-#else
-        if (wait) __atomic_store_n(u32p(addr), (uint32_t)(cur - 1), __ATOMIC_SEQ_CST);
-#endif
     } else if (type == ARB_WAIT_EQ) wait = cur == value;
     else { pthread_mutex_unlock(&g_klock); return R_INVALID_ENUM; }
     if (!wait) { pthread_mutex_unlock(&g_klock); return R_INVALID_STATE; }
@@ -880,15 +923,10 @@ static uint32_t svc_signal_to_address(uint64_t addr, uint32_t type, int32_t valu
     if (type == ARB_SIGNAL) {
         arbiter_wake(addr, count);
     } else if (type == ARB_SIGNAL_INC_EQ) {
-#ifdef __ANDROID__
         uint32_t expect = (uint32_t)value;
         if (!__atomic_compare_exchange_n(u32p(addr), &expect, (uint32_t)value + 1, false, __ATOMIC_SEQ_CST,
                                          __ATOMIC_SEQ_CST)) r = R_INVALID_STATE;
         else arbiter_wake(addr, count);
-#else
-        if (cur != value) r = R_INVALID_STATE;
-        else { __atomic_store_n(u32p(addr), (uint32_t)(cur + 1), __ATOMIC_SEQ_CST); arbiter_wake(addr, count); }
-#endif
     } else if (type == ARB_SIGNAL_MOD_EQ) {
         int waiting = 0;
         for (KThread *t = g_waitlist; t; t = t->wnext)
@@ -896,15 +934,10 @@ static uint32_t svc_signal_to_address(uint64_t addr, uint32_t type, int32_t valu
         int32_t nv;
         if (count <= 0) nv = waiting > 0 ? value - 2 : value + 1;
         else nv = waiting == 0 ? value + 1 : (waiting <= count ? value - 1 : value);
-#ifdef __ANDROID__
         uint32_t expect = (uint32_t)value;
         if (!__atomic_compare_exchange_n(u32p(addr), &expect, (uint32_t)nv, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
             r = R_INVALID_STATE;
         else arbiter_wake(addr, count);
-#else
-        if (cur != value) r = R_INVALID_STATE;
-        else { __atomic_store_n(u32p(addr), (uint32_t)nv, __ATOMIC_SEQ_CST); arbiter_wake(addr, count); }
-#endif
     } else {
         r = R_INVALID_ENUM;
     }
@@ -980,19 +1013,29 @@ void kernel_log_threads(uint64_t svc_ns) {
     for (KThread *t = g_threads; t; t = t->anext) {
         if (t->finished) continue;
         uint32_t n = t->svc_now;
-#ifdef __ANDROID__
+#if BOTW_CORE_TURNS
         char c0[24] = "";
         if (t->core0_held) snprintf(c0, sizeof c0, ", holds core %d", t->lock_core);
 #else
         const char *c0 = "";
 #endif
-        if (n && now - t->svc_since > svc_ns)
+        if (n && now - t->svc_since > svc_ns) {
             LOG("[watchdog]  t%llu prio %d core %d: svc %02x for %.1f s (%llx, %llx, %llx, %llx) from %llx; wait kind %d addr %llx%s\n",
                 (unsigned long long)t->id, t->prio, __atomic_load_n(&t->core, __ATOMIC_RELAXED), n - 1,
                 (now - t->svc_since) / 1e9, (unsigned long long)t->svc_args[0], (unsigned long long)t->svc_args[1],
                 (unsigned long long)t->svc_args[2], (unsigned long long)t->svc_args[3],
                 (unsigned long long)t->svc_lr, (int)t->wait_kind, (unsigned long long)t->wait_addr, c0);
-        else {
+            // The app's callers above the wait (x29 chain): the guest functions waiting on this event, for sym.py.
+            uint64_t fp = t->cpu.x[29], sp = t->cpu.sp;
+            if (fp < sp || fp >= sp + (8u << 20) || (fp & 7)) fp = 0;
+            for (int i = 0; fp && i < 12; i++) {
+                uint64_t next = *(const uint64_t *)(uintptr_t)fp, ret = *(const uint64_t *)(uintptr_t)(fp + 8);
+                if (ret < GUEST_LO || ret >= GUEST_HI) break;
+                LOG("[watchdog]     #%d lr %llx\n", i, (unsigned long long)ret);
+                if (next <= fp) break;
+                fp = next;
+            }
+        } else {
             extern const char *hle_slot_name(uint64_t pc);  // (dispatch.c: a host function's fake address)
             const char *fn = hle_slot_name(t->cpu.pc);
             LOG("[watchdog]  t%llu prio %d core %d: running%s, pc %llx%s%s lr %llx%s\n", (unsigned long long)t->id, t->prio,
@@ -1047,7 +1090,7 @@ void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
         me->svc_lr = c->x[30];
         me->svc_now = imm + 1;
     }
-#ifdef __ANDROID__
+#if BOTW_CORE_TURNS
     kernel_preempt_point();
     bool blocks = svc_blocks(imm);
     if (blocks) core0_release(t_cur);
@@ -1455,7 +1498,7 @@ void kernel_stop_threads(void (*idle)(void)) {
         pthread_once(&g_nothread_once, nothread_cond_init);
         pthread_cond_broadcast(&g_nothread_cond);
         pthread_mutex_unlock(&g_klock);
-#ifdef __ANDROID__
+#if BOTW_CORE_TURNS
         pthread_mutex_lock(&c0_m);
         pthread_cond_broadcast(&c0_cv);
         pthread_mutex_unlock(&c0_m);
@@ -1484,7 +1527,7 @@ void kernel_stop_threads(void (*idle)(void)) {
 // can still point at some (vi.c's vsync event, signalled by its host timer thread).
 void kernel_reset(void) {
     pthread_mutex_lock(&g_klock);
-#ifdef __ANDROID__
+#if BOTW_CORE_TURNS
     pthread_mutex_lock(&c0_m);
     memset(cq, 0, sizeof cq);
     c0_nevicted = 0;
@@ -1513,7 +1556,7 @@ void kernel_reset(void) {
 
 void kernel_init(void) {
     watchdog_start();
-#ifdef __ANDROID__
+#if LARECOMP_DYN_BASE
     tls_next = TLS_BASE;
 #endif
     // Reserve the heap, alias, stack, and TLS regions.

@@ -1,7 +1,8 @@
 // BOTWRecompAndroid entry: load modules, set up the kernel, run nn::init::Start on the main thread.
 #include <SDL3/SDL.h>
-#ifdef __ANDROID__
-#include <SDL3/SDL_main.h>  // (main() becomes SDL_main, which SDLActivity runs)
+#include "platform.h"
+#if defined(__ANDROID__) || PLAT_IOS
+#include <SDL3/SDL_main.h>  // (main() becomes SDL_main: SDLActivity on Android, SDLUIKitDelegate on iOS)
 #endif
 #include <stdbool.h>
 #include <stdlib.h>
@@ -99,6 +100,16 @@ static void rtld_start_legacy(Cpu *c) {
 // Claim the guest address range before anything else can map there. The host allocator places
 // regions at random addresses in the same window; on a collision, re-exec for a fresh layout.
 __attribute__((constructor(101))) static void reserve_guest_space(void) {
+#if LARECOMP_DYN_BASE && PLAT_IOS
+    // The packed 5.25 GB window wherever the process has room (the gaps move with every launch): no re-exec on iOS.
+    uint64_t lo = plat_place_guest(GUEST_SIZE);
+    if (!lo) {
+        fprintf(stderr, "FATAL: no room for the guest window (%llu MB below 2^39)\n", (unsigned long long)(GUEST_SIZE >> 20));
+        exit(1);
+    }
+    g_guest_lo = lo;
+    return;
+#else
     if (plat_reserve_guest(GUEST_LO, GUEST_HI)) return;
     const char *tries = getenv("LARECOMP_REEXEC");
     int n = tries ? atoi(tries) : 0;
@@ -112,6 +123,7 @@ __attribute__((constructor(101))) static void reserve_guest_space(void) {
     plat_exec(NULL);
     perror("re-exec");
     exit(1);
+#endif
 }
 
 // ------------------------------------------------------------------ boot / in-place reboot

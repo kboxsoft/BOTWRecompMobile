@@ -36,6 +36,7 @@
 #include "../platform.h"
 #include "../settings.h"
 #include "../framepace.h"
+#include "../nvn/backend.h"
 #include "../touch_cam.h"
 
 #ifdef LARECOMP_NO_FFMPEG
@@ -181,9 +182,9 @@ int framepace_target(void) {
     if (event == -2) event = env_int("LARECOMP_EVENT_FPS", -1);  // (-1: the setting - Cutscenes at 60 fps, else 30)
     // (Video > Frame rate: 20, 30, 40 / 45, 60; Auto is 60 here - the clock follows whatever the frames really take.
     // 40 / 45: whichever the screen shows evenly, vulkan/device.c vk_between_fps - the game in its 60 fps way)
-    extern int vk_between_fps(void);
+
     int fps = forced >= 0 ? forced : fps_mode_now() == 1 ? 30 : fps_mode_now() == 3 ? 20
-            : fps_mode_now() == 4 ? vk_between_fps() : 60;
+            : fps_mode_now() == 4 ? gfx_between_fps() : 60;
     if (movie > 0 && __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0 && (fps == 0 || fps > movie)) fps = movie;
     if (menu > 0 && (fps == 0 || fps > menu) && in_menu()) fps = menu;
     int ev = event >= 0 ? event : g_settings.event_fps_unlock ? 0 : 30;
@@ -336,10 +337,10 @@ void rt_vfr_update(uint64_t vfr) {
     uint32_t iv = g_vfr_iv;
     // (Frame rate 40 / 45: the game's 60 fps way, interval 1, whatever the ratio - at 40 (0.75) the rule below kept 2
     // while the frame loop ran at 1 (nvn/objects.c), the mismatch that sank Link at 20 fps)
-    extern double vk_frame_work_ms(void);
+
     static int no_escape = -1;
     if (no_escape < 0) no_escape = env_int("LARECOMP_NO_INTERVAL_ESCAPE", 0);
-    double w = no_escape ? -1 : vk_frame_work_ms();
+    double w = no_escape ? -1 : gfx_frame_work_ms();
     // Into 20 fps only when the frames themselves are slow: a hitch's frames (a menu closing, a save, shaders compiling;
     // over 100 ms, left out of the work) pushed the average over 1.3 while the work still fit 30 fps' 33 ms, and the
     // game spent the next ~15 s at 20 (#374 #439 #433, POCO F7).

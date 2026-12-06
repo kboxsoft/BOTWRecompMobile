@@ -35,7 +35,7 @@ extern "C" {
 #include "settings.h"
 #include "paths.h"
 #include "touch_cam.h"
-uint64_t vk_imgui_texture_rgba(const void *rgba, int w, int h);
+uint64_t gfx_imgui_texture_rgba(const void *rgba, int w, int h);
 bool menu_input_captured(void);  // ui/menu.mm
 void menu_test_open(void);       // ui/menu.mm: opens the in-game menu
 int nfp_reader_state(void);      // services/nfp.c: 1 while the game looks for an amiibo
@@ -847,7 +847,7 @@ static void load_touch_skin(void) {
     for (int y = 0; y < rgba->h; y++)
         memcpy(pixels.data() + (size_t)y * rgba->w * 4,
                (const uint8_t *)rgba->pixels + (size_t)y * rgba->pitch, (size_t)rgba->w * 4);
-    touch_skin = (ImTextureID)vk_imgui_texture_rgba(pixels.data(), rgba->w, rgba->h);
+    touch_skin = (ImTextureID)gfx_imgui_texture_rgba(pixels.data(), rgba->w, rgba->h);
     if (touch_skin) fprintf(stderr, "[touch] Sheikah skin loaded (%dx%d)\n", rgba->w, rgba->h);
     SDL_DestroySurface(rgba);
 }
@@ -866,7 +866,7 @@ static ImTextureID texture_from_png(const char *name, const char *dev_rel) {
     std::vector<uint8_t> pixels((size_t)rgba->w * rgba->h * 4);
     for (int y = 0; y < rgba->h; y++)
         memcpy(pixels.data() + (size_t)y * rgba->w * 4, (const uint8_t *)rgba->pixels + (size_t)y * rgba->pitch, (size_t)rgba->w * 4);
-    ImTextureID t = (ImTextureID)vk_imgui_texture_rgba(pixels.data(), rgba->w, rgba->h);
+    ImTextureID t = (ImTextureID)gfx_imgui_texture_rgba(pixels.data(), rgba->w, rgba->h);
     SDL_DestroySurface(rgba);
     return t;
 }
@@ -935,7 +935,7 @@ static ImTextureID decode_item_icon(const char *item) {  // (UI/StockItem/<item>
     std::vector<uint8_t> f = yaz0(raw, n), px;
     free(raw);
     uint32_t w, h;
-    return bntx_rgba(f, px, &w, &h) ? (ImTextureID)vk_imgui_texture_rgba(px.data(), (int)w, (int)h) : 0;
+    return bntx_rgba(f, px, &w, &h) ? (ImTextureID)gfx_imgui_texture_rgba(px.data(), (int)w, (int)h) : 0;
 }
 
 // The equipped weapon, bow and shield (hle/pouch.c), by actor name - their icons read once each and kept (a DLC item,

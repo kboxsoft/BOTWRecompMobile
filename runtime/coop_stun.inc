@@ -142,8 +142,11 @@ static int local_addrs(CoopLocalAddr *out, int max, const struct sockaddr_storag
         for (struct ifaddrs *i = ifs; i; i = i->ifa_next) {
             if (!i->ifa_addr || !(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
             // The mobile network's interfaces (POCO: rmnet_data3 with a CGNAT 100.x shown as a VPN's, 2026-11-30): nobody
-            // reaches them from outside, and its IPv6 counts only when it is the default route (above)
-            if (strstr(i->ifa_name, "rmnet") || strstr(i->ifa_name, "ccmni") || strstr(i->ifa_name, "pdp") || strstr(i->ifa_name, "wwan")) continue;
+            // reaches them from outside, and its IPv6 counts only when it is the default route (above). The same for
+            // Apple's peer-to-peer links (awdl0/llw0: AirDrop/AirPlay, up but not on any LAN).
+            if (strstr(i->ifa_name, "rmnet") || strstr(i->ifa_name, "ccmni") || strstr(i->ifa_name, "pdp") || strstr(i->ifa_name, "wwan") ||
+                strstr(i->ifa_name, "awdl") || strstr(i->ifa_name, "llw"))
+                continue;
             if (i->ifa_addr->sa_family == AF_INET) {
                 const uint8_t *b = (const uint8_t *)&((struct sockaddr_in *)i->ifa_addr)->sin_addr;
                 uint32_t h = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];

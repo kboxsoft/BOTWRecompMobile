@@ -3,16 +3,33 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
 
 #include "../kernel.h"
 #include "../settings.h"
 #include "../framepace.h"
 #include "nvn.h"
+#if BOTW_BACKEND_METAL
+#include "metal/rqueue.h"
+#endif
 #include "vulkan/watchdog.h"
 
 void renderer_sync(void);
 
 static uint64_t next_debug_id = 1;
+
+// Log-only host thread id (gettid is Linux/Bionic; Darwin has pthread_threadid_np).
+static unsigned long host_tid(void) {
+#if defined(__APPLE__)
+    uint64_t t = 0;
+    pthread_threadid_np(NULL, &t);
+    return (unsigned long)t;
+#else
+    return (unsigned long)gettid();
+#endif
+}
 
 // ================================================================== device
 // NVNdeviceInfo -> value
@@ -228,6 +245,12 @@ NVN(nvnQueueSubmitCommands) {
     nvn_check_handles(c, "SubmitCommands", n, handles);
     extern void nvn_check_list(uint64_t h, int depth);  // cmdbuf.c
     for (int i = 0; i < n; i++) nvn_check_list(handles[i], 0);
+#if BOTW_BACKEND_METAL
+    if (rq_on()) {
+        for (int i = 0; i < n; i++) rq_submit(handles[i]);  // the render thread translates it (rqueue.c)
+        return;
+    }
+#endif
     for (int i = 0; i < n; i++) backend_execute(handles[i]);
 }
 NVN(nvnQueueFlush) { (void)c; }
@@ -246,7 +269,13 @@ NVN(nvnQueueFinish) {
     kernel_blocking_end();
 }
 #else
-NVN(nvnQueueFinish) { (void)c; renderer_sync(); }
+NVN(nvnQueueFinish) {
+    (void)c;
+#if BOTW_BACKEND_METAL
+    if (rq_on()) rq_drain();
+#endif
+    renderer_sync();
+}
 #endif
 
 static NvnSync *sync_of(uint64_t guest) {
@@ -267,9 +296,26 @@ NVN(nvnQueueFenceSync) {
     s->frame = renderer_present_count();
 }
 #else
-NVN(nvnQueueFenceSync) { NvnSync *s = sync_of(A(1)); s->signaled = 1; s->seq = renderer_fence_seq(); }
+NVN(nvnQueueFenceSync) {
+    NvnSync *s = sync_of(A(1));
+    s->signaled = 1;
+#if BOTW_BACKEND_METAL
+    s->seq = rq_on() ? rq_fence_seq() : renderer_fence_seq();
+#else
+    s->seq = renderer_fence_seq();
 #endif
-void nvn_sync_set_seq(uint64_t guest, uint64_t seq) { NvnSync *s = sync_of(guest); s->signaled = 1; s->seq = seq; }
+}
+#endif
+void nvn_sync_set_seq(uint64_t guest, uint64_t seq) {
+#if BOTW_BACKEND_METAL
+    // (the render thread runs a list whose fences were numbered when it was queued; a later fence on the same sync
+    // must keep its own item number - rqueue.c)
+    if (rq_current_item()) return;
+#endif
+    NvnSync *s = sync_of(guest);
+    s->signaled = 1;
+    s->seq = seq;
+}
 NVN(nvnQueueWaitSync) { RET(1); }
 
 // ================================================================== sync / event
@@ -404,9 +450,19 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         renderer_wait_seq(target);
     } else
 #endif
+#if BOTW_BACKEND_METAL
+    if (flush) { if (rq_on()) rq_flush(); else renderer_flush(); }
+    else if (whole) { if (rq_on()) rq_drain(); renderer_sync(); }
+    else {
+        uint64_t seq = sync_of(A(0))->seq;
+        if (seq && rq_on()) seq = rq_wait_item(seq);  // translated and submitted, then the GPU work
+        renderer_wait_seq(seq);  // only the submission that holds this fence
+    }
+#else
     if (flush) renderer_flush();
     else if (whole) renderer_sync();
     else renderer_wait_seq(sync_of(A(0))->seq);  // only the submission that holds this fence
+#endif
 #ifdef __ANDROID__
     kernel_blocking_end();
     vk_wd_leave(wd_mark);
@@ -1076,7 +1132,7 @@ NVN(nvnSamplerBuilderSetWrapMode) {
         while (i < ns && seen[i] != k) i++;
         if (i == ns && ns < 256) {
             seen[ns++] = k;
-            LOG("[nvn] SetWrapMode %llu %llu %llu (thread %d, lr %llx; callers", (unsigned long long)A(1), (unsigned long long)A(2), (unsigned long long)A(3), (int)gettid(), (unsigned long long)c->x[30]);
+            LOG("[nvn] SetWrapMode %llu %llu %llu (thread %d, lr %llx; callers", (unsigned long long)A(1), (unsigned long long)A(2), (unsigned long long)A(3), (int)host_tid(), (unsigned long long)c->x[30]);
             uint64_t fp = c->x[29];  // frame records: [previous fp, return address]
             for (int d = 0; d < 8 && fp && (fp & 7) == 0; d++) {
                 LOG(" %llx", (unsigned long long)((const uint64_t *)(uintptr_t)fp)[1]);
@@ -1145,7 +1201,7 @@ NVN(nvnSamplerInitialize) {
     NvnSamplerDesc *d = sampler_intern(&want);
     if (getenv("LARECOMP_LOG_SMPREG"))
         LOG("[nvn] SamplerInitialize object %llx wrap %u %u %u min %u (old host %p, lr %llx, thread %d)\n", (unsigned long long)A(0), d->wrap[0], d->wrap[1],
-            d->wrap[2], d->min_filter, (void *)HOST(NvnSamplerDesc, A(0)), (unsigned long long)c->x[30], (int)gettid());
+            d->wrap[2], d->min_filter, (void *)HOST(NvnSamplerDesc, A(0)), (unsigned long long)c->x[30], (int)host_tid());
     SET_HOST(A(0), d);
     // The guest object holds the settings too, after our pointer: games compare sampler objects - BOTW's agl reuses
     // the pool slot of an equal one it already registered; with only stale bytes there, the eft's mirrored lens-streak
@@ -1387,7 +1443,7 @@ NVN(nvnSamplerPoolRegisterSampler) {
     if (getenv("LARECOMP_LOG_SMPREG") && id >= 0 && id < d->count) {  // every registration (diagnosis)
         const NvnSamplerDesc *sd = &((NvnSamplerDesc *)d->entries)[id];
         LOG("[nvn] RegisterSampler %d <- object %llx wrap %u %u %u min %u lod %.1f..%.1f (lr %llx, thread %d)\n", id, (unsigned long long)A(2), sd->wrap[0], sd->wrap[1],
-            sd->wrap[2], sd->min_filter, sd->lod_min, sd->lod_max, (unsigned long long)c->x[30], (int)gettid());
+            sd->wrap[2], sd->min_filter, sd->lod_min, sd->lod_max, (unsigned long long)c->x[30], (int)host_tid());
     }
     static int watch_id = -2;  // LARECOMP_WATCH_SMPID=<dec id>
     if (watch_id == -2) watch_id = getenv("LARECOMP_WATCH_SMPID") ? atoi(getenv("LARECOMP_WATCH_SMPID")) : -1;

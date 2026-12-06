@@ -195,6 +195,36 @@ void rt_paths_init(void) {
         const char *xdg = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
         if (xdg && *xdg == '/') snprintf(root, sizeof root, "%s/botwrecompandroid", xdg);
         else snprintf(root, sizeof root, "%s/.local/share/botwrecompandroid", home && *home ? home : "/tmp");
+#elif PLAT_IOS
+        // The app's Documents folder (Files > On My iPhone > BOTW Recomp). A moved data folder is kept as a
+        // security-scoped bookmark in data_root.bookmark there: a path outside the sandbox grants nothing next launch.
+        const char *docs = plat_ios_documents();
+        snprintf(root, sizeof root, "%s", docs);
+        char note[1100];
+        snprintf(note, sizeof note, "%s/data_root.bookmark", docs);
+        FILE *bf = fopen(note, "rb");
+        if (bf) {
+            char line[8192] = "";
+            if (fgets(line, sizeof line, bf)) {
+                line[strcspn(line, "\r\n")] = 0;
+                if (line[0] == '/') snprintf(root, sizeof root, "%s", line);
+                else {
+                    char p[1024];
+                    int r = plat_ios_bookmark_resolve(line, p, sizeof p);
+                    if (r != 0) {
+                        snprintf(root, sizeof root, "%s", p);
+                        if (r < 0) {  // (stale: rewrite it now that the scope is open)
+                            char b64[8192];
+                            if (plat_ios_bookmark_make(p, b64, sizeof b64)) {
+                                FILE *w = fopen(note, "wb");
+                                if (w) { fprintf(w, "%s\n", b64); fclose(w); }
+                            }
+                        }
+                    } else fprintf(stderr, "[paths] data_root.bookmark doesn't resolve: using Documents\n");
+                }
+            }
+            fclose(bf);
+        }
 #else
         const char *home = getenv("HOME");
         snprintf(root, sizeof root, "%s/Library/Application Support/" RT_BUNDLE_ID, home && *home ? home : "/tmp");
@@ -241,7 +271,11 @@ bool rt_resource(const char *name, const char *dev_rel, char *out, size_t n) {
     char c[4][1100] = {{0}};
     if (name) {
         snprintf(c[0], sizeof c[0], "%s" SEP "%s", g_exe_dir, name);
+#if PLAT_IOS
+        snprintf(c[1], sizeof c[1], "%s" SEP "%s", plat_ios_bundle_dir(), name);  // (flat .app: icon, fonts)
+#else
         snprintf(c[1], sizeof c[1], "%s" SEP ".." SEP "Resources" SEP "%s", g_exe_dir, name);  // .app/Contents/Resources
+#endif
     }
     if (dev_rel) {
         snprintf(c[2], sizeof c[2], "%s" SEP "%s", g_start, dev_rel);

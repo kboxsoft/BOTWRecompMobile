@@ -31,6 +31,7 @@
 #include "coop_net.h"
 #include "cpu.h"
 #include "hle.h"
+#include "nvn/backend.h"
 #include "rt.h"
 #include "settings.h"
 

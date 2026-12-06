@@ -38,6 +38,7 @@ Settings g_settings = {
     .effects_volume = 100,
     .reverb = true,
     .movie_audio = true,
+    .vibration = 100,
     .motion = true,
     .pad_gyro_axes_rev = PAD_GYRO_AXES_REV,
     .shadows = true,
@@ -47,7 +48,6 @@ Settings g_settings = {
     .touch_controls = true,
     .overlay_pos = {-1, -1},
     .overlay_scale = 75,
-    .vibration = 100,
     .overlay_opacity = 100,
     .overlay_items = OVERLAY_ALL,
     .touch_pos = {{-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1},
@@ -224,6 +224,16 @@ static pthread_mutex_t g_settings_lock = PTHREAD_MUTEX_INITIALIZER;
 static Settings g_defaults;  // (the defaults above, kept before the file overrides them: settings_reset_defaults)
 static bool g_have_defaults;
 
+
+static void apply_upscaler_env(void) {
+    const char *e = getenv("LARECOMP_UPSCALER");
+    if (!e || !*e) return;
+    if (!strcmp(e, "bilinear") || !strcmp(e, "0")) g_settings.upscaler = UPSCALE_BILINEAR;
+    else if (!strcmp(e, "metalfx") || !strcmp(e, "1")) g_settings.upscaler = UPSCALE_METALFX;
+    else if (!strcmp(e, "fsr1")) g_settings.upscaler = UPSCALE_FSR1;
+    else if (!strcmp(e, "sgsr1")) g_settings.upscaler = UPSCALE_SGSR1;
+}
+
 void settings_reset_defaults(void) {
     pthread_mutex_lock(&g_settings_lock);
     if (!g_have_defaults) {
@@ -235,7 +245,7 @@ void settings_reset_defaults(void) {
     g_settings.center_world_map = d->center_world_map;
     g_settings.fullscreen = d->fullscreen;
     g_settings.res_mode = d->res_mode;
-    g_settings.upscaler = d->upscaler;
+    g_settings.upscaler = d->upscaler; apply_upscaler_env();
     g_settings.out_lines = d->out_lines;
     g_settings.antialias = d->antialias;
     g_settings.shadows = d->shadows;
@@ -259,9 +269,6 @@ void settings_reset_defaults(void) {
     g_settings.overlay_scale = d->overlay_scale;
     g_settings.overlay_opacity = d->overlay_opacity;
     g_settings.overlay_items = d->overlay_items;
-    g_settings.fps_mode = d->fps_mode;
-    g_settings.event_fps_unlock = d->event_fps_unlock;
-    g_settings.thermal_cap = d->thermal_cap;
     g_settings.shader_int32 = d->shader_int32;
     g_settings.sync_lag = d->sync_lag;
     g_settings.low_ram = d->low_ram;
@@ -270,8 +277,16 @@ void settings_reset_defaults(void) {
     g_settings.core_turns = d->core_turns;
     g_settings.files_in_place = d->files_in_place;
 #endif
+    g_settings.fps_mode = d->fps_mode;
+    g_settings.event_fps_unlock = d->event_fps_unlock;
+    g_settings.thermal_cap = d->thermal_cap;
+    g_settings.stick_deadzone = d->stick_deadzone;
+    g_settings.vibration = d->vibration;
+    g_settings.vibration_phone = d->vibration_phone;
     pthread_mutex_unlock(&g_settings_lock);
 }
+
+
 
 void settings_load(void) {
     static bool loaded;
@@ -319,11 +334,11 @@ void settings_load(void) {
         else if (!strcmp(key, "overlay_opacity")) g_settings.overlay_opacity = atoi(val);
         else if (!strcmp(key, "overlay_items")) g_settings.overlay_items = atoi(val);
 #endif
-#ifdef __ANDROID__
-        else if (!strcmp(key, "touch_controls")) g_settings.touch_controls = atoi(val) != 0;
         else if (!strcmp(key, "cutscenes_60")) g_settings.event_fps_unlock = atoi(val) != 0;
         else if (!strcmp(key, "thermal_cap")) g_settings.thermal_cap = atoi(val) != 0;
         else if (!strcmp(key, "frame_rate")) g_settings.fps_mode = !strcmp(val, "30") ? 1 : !strcmp(val, "60") ? 2 : !strcmp(val, "20") ? 3 : !strcmp(val, "45") ? 4 : 0;
+#ifdef __ANDROID__
+        else if (!strcmp(key, "touch_controls")) g_settings.touch_controls = atoi(val) != 0;
         else if (!strcmp(key, "shader_int32")) g_settings.shader_int32 = atoi(val) != 0;
         else if (!strcmp(key, "sync_lag")) g_settings.sync_lag = atoi(val) != 0;
         else if (!strcmp(key, "native_code")) g_settings.native_code = atoi(val) != 0;
@@ -427,6 +442,7 @@ void settings_load(void) {
         else if (!strcmp(key, "aspect_asked")) g_settings.aspect_asked = atoi(val) != 0, aspect_key = true;
         else bind_settings_load(key, val);  // bind_pad_* / bind_key_*: runtime/hle/bindings.c
     }
+    apply_upscaler_env();
     fclose(f);
     if (!pad_gyro_axes_rev_key)
         g_settings.pad_gyro_axes_rev = g_settings.pad_gyro_axes ? 1 : PAD_GYRO_AXES_REV;
@@ -460,6 +476,12 @@ static void settings_save_locked(void) {
                 g_settings.pad_gyro_axes_rev >= PAD_GYRO_AXES_REV ? g_settings.pad_gyro_axes_rev : PAD_GYRO_AXES_REV);
     fprintf(f, "frame_generation = %d\nframe_generation_mult = %d\nframe_generation_flow = %d\n", g_settings.lsfg,
             g_settings.lsfg_mult, g_settings.lsfg_flow);
+    fprintf(f, "frame_rate = %s\n", g_settings.fps_mode == 1 ? "30" : g_settings.fps_mode == 2 ? "60" : g_settings.fps_mode == 3 ? "20" :
+               g_settings.fps_mode == 4 ? "45" : "auto");
+    fprintf(f, "thermal_cap = %d\n", g_settings.thermal_cap ? 1 : 0);
+    fprintf(f, "cutscenes_60 = %d\n", g_settings.event_fps_unlock);
+    fprintf(f, "stick_deadzone = %.2f\n", g_settings.stick_deadzone);
+    fprintf(f, "vibration = %d\nvibration_phone = %d\n", g_settings.vibration, g_settings.vibration_phone ? 1 : 0);
 #ifdef __ANDROID__
     fprintf(f, "overlay = %s\n", g_settings.overlay_style == 1 ? "compact" : "full");
     fprintf(f, "overlay_pos = %.4f,%.4f\n", g_settings.overlay_pos[0], g_settings.overlay_pos[1]);
@@ -468,10 +490,6 @@ static void settings_save_locked(void) {
 #endif
 #ifdef __ANDROID__
     fprintf(f, "touch_controls = %d\n", g_settings.touch_controls);
-    fprintf(f, "frame_rate = %s\n", g_settings.fps_mode == 1 ? "30" : g_settings.fps_mode == 2 ? "60" : g_settings.fps_mode == 3 ? "20" :
-               g_settings.fps_mode == 4 ? "45" : "auto");
-    fprintf(f, "thermal_cap = %d\n", g_settings.thermal_cap ? 1 : 0);
-    fprintf(f, "cutscenes_60 = %d\n", g_settings.event_fps_unlock);
     fprintf(f, "shader_int32 = %d\nsync_lag = %d\nnative_code = %d\nfiles_in_place = %d\n", g_settings.shader_int32,
             g_settings.sync_lag, g_settings.native_code, g_settings.files_in_place);
     fprintf(f, "pipe_prewarm = %d\n", g_settings.pipe_prewarm ? 1 : 0);
@@ -495,8 +513,6 @@ static void settings_save_locked(void) {
     fprintf(f, "touch_cam_direct = %d\ntouch_cam_sens = %.2f\ntouch_cam_sens_y = %.2f\ntouch_cam_aim = %.2f\n",
             g_settings.touch_cam_direct, g_settings.touch_cam_sens, g_settings.touch_cam_sens_y, g_settings.touch_cam_aim);
     fprintf(f, "touch_minimap_top = %d\n", g_settings.touch_minimap_top ? 1 : 0);
-    fprintf(f, "stick_deadzone = %.2f\n", g_settings.stick_deadzone);
-    fprintf(f, "vibration = %d\nvibration_phone = %d\n", g_settings.vibration, g_settings.vibration_phone ? 1 : 0);
     fprintf(f, "touch_scale = %.2f\ntouch_opacity = %.2f\ntouch_layout = ", g_settings.touch_scale, g_settings.touch_opacity);
     for (int i = 0; i < TOUCH_NCTL; i++)
         fprintf(f, "%s%.4f,%.4f", i ? "," : "", g_settings.touch_pos[i][0], g_settings.touch_pos[i][1]);
@@ -567,4 +583,6 @@ void settings_set_pad_gyro_axes(int val) {
 #ifdef __ANDROID__
 // Settings > "Switch-style core turns" (kernel.c core0_init reads it when the game's threads first take turns)
 bool settings_core_turns(void) { return g_settings.core_turns; }
+#else
+bool settings_core_turns(void) { return false; }  // (the setting is Android-only; core 0 still takes turns)
 #endif

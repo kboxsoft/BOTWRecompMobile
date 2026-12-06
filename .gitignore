@@ -5,6 +5,12 @@ input/
 /Dump/
 /drivers/
 extracted/
+# per-version data roots (1.6.0 / 1.8.2 / 1.9.0): the player's game files and built code
+/v160/
+/v182/
+/v190/
+# the game version the start screen selected
+/game_version.txt
 generated/
 generated-*/
 /rando/

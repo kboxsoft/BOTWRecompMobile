@@ -27,8 +27,7 @@ extern "C" void coop_draw_overlay(void);
 #include "imgui_impl_vulkan.h"
 extern "C" bool vk_imgui_backend_init(void);  // runtime/nvn/vulkan/imgui_glue.cpp
 extern "C" bool vk_rendering_active(void);    // runtime/nvn/vulkan/rpcompat.c
-extern "C" bool vk_low_ram(void);                // runtime/nvn/vulkan/exec.c: RAM saving as the app started
-extern "C" bool vk_low_ram_auto(long *total_mb); // (what Automatic picks on this device)
+
 #endif
 
 extern "C" {
@@ -38,10 +37,13 @@ extern "C" {
 void input_reset(void);
 void controls_bindings_draw(float scale);  // controls_ui.mm
 #include "../input_bind.h"
+#include "../nvn/backend.h"
 #include "../paths.h"
-int vk_fg_status(const char **why);  // (vulkan/lsfg/lsfg_present.c: frame generation)
 bool framepace_thermal_capped(void);  // hle/framepace.c: the thermal cap holds 60 / 45 fps at 30 now
+#ifdef __ANDROID__  // (frame generation is Vulkan/Android only: BOTW_LSFG)
+int vk_fg_status(const char **why);  // (vulkan/lsfg/lsfg_present.c)
 const char *vk_fg_dll_path(void);
+#endif
 }
 
 // ------------------------------------------------------------------ state shared with the main thread
@@ -452,8 +454,10 @@ static void init(void) {
         g_menu_font_big = io.Fonts->AddFontFromFileTTF(baloo, 72, &cfg);
         i18n_merge_fonts(io.Fonts, 72);
     }
+    // option_rows / ui::text need Karla (Esc in-game menu on macOS too — was Android-only and left a stale
+    // launcher Ctx pointing at freed ImFont*, SIGSEGV in AddText at ~0xa)
+    ui::add_fonts(io.Fonts, ui::px_per_dp(g_menu_init_h > 0 ? g_menu_init_h : 1080.0f));
 #ifdef __ANDROID__
-    ui::add_fonts(io.Fonts, ui::px_per_dp(g_menu_init_h));  // (the menu's Karla faces: ui/ui_theme.mm)
     for (const char *p : {"/system/fonts/RobotoStatic-Regular.ttf", "/system/fonts/Roboto-Regular.ttf"}) {
         if (FILE *f = fopen(p, "rb")) fclose(f);
         else continue;
@@ -467,6 +471,7 @@ static void init(void) {
     if (!io.Fonts->Build()) {  // (a font ImGui couldn't read left the atlas empty: its upload crashed - ImGui's own font)
         fprintf(stderr, "[ui] the menu's fonts didn't build: ImGui's default font instead\n");
         io.Fonts->Clear();
+        ui::forget_context(g_ctx);  // Karla face* pointed into the cleared atlas
         g_font = g_font_big = g_menu_font = g_menu_font_big = io.Fonts->AddFontDefault();
     }
     style_init();
@@ -814,7 +819,7 @@ static void tab_display(void) {
                                    "(Internal resolution) follows it.\n\nThe final image is %.0f x %.0f."),
                  1920.0 * ox, 1080.0 * oy);
         if (on > 0 && on < (int)sizeof od)
-            snprintf(od + on, sizeof od - on, "\n\n%s", vk_low_ram()
+            snprintf(od + on, sizeof od - on, "\n\n%s", gfx_low_ram()
                          ? tr("Auto: 720p at most, with RAM saving on - on these devices the GPU is the limit, and the "
                               "last passes at more lines cost it frames.")
                          : tr("Auto: 1080p on screens with more lines than that, where it costs the GPU the most; the "
@@ -854,7 +859,7 @@ static void tab_display(void) {
         void launcher_restart_app(void);  // (ui/launcher.mm)
         static const char *ram[] = {"Automatic", "On", "Off"};  // display order -> low_ram -1 / 1 / 0
         int ri = g_settings.low_ram < 0 ? 0 : g_settings.low_ram ? 1 : 2;
-        bool autolow = vk_low_ram_auto(NULL);
+        bool autolow = gfx_low_ram_auto(NULL);
         if (opt_choice("RAM saving", &ri, ram, 3, 0,
                        autolow ? "For devices with 4 GB of RAM or less, where Android closes the game when memory runs out: "
                                  "smaller GPU buffers, textures' copies given back once on the GPU, compressed textures at "
@@ -868,7 +873,7 @@ static void tab_display(void) {
                                  "Applies when BOTWRecompAndroid restarts."))
             g_settings.low_ram = ri == 0 ? -1 : ri == 1 ? 1 : 0;
         bool want = g_settings.low_ram < 0 ? autolow : g_settings.low_ram != 0;
-        if (want != vk_low_ram() && !getenv("LARECOMP_LOW_RAM") &&
+        if (want != gfx_low_ram() && !getenv("LARECOMP_LOW_RAM") &&
             opt_button("Restart to apply RAM saving", "Closes BOTWRecompAndroid and opens it again with the new setting. "
                                                       "Progress since the game's last save is lost.", "Restart"))
             ImGui::OpenPopup("##ram_restart");
@@ -1390,6 +1395,8 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     opt_focus_first(false);
     return;
 #endif
+    // Desktop Esc menu still draws via opt_page → ui::text; need ui::k like the Android frame_begin above.
+    ui::frame_begin(ImGui::GetIO().DisplaySize.y);
     int cur = 0;  // g_tab / g_tab_request hold ids
     for (int i = 0; i < ntabs; i++) if (tabs[i].id == g_tab) cur = i;
     if (!tabs[cur].on) cur = 0;
@@ -1435,7 +1442,8 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
             bool open = ImGui::BeginTabItem(lbl, NULL, f);
             ImGui::PopStyleColor(lit ? 3 : 1);
             if (focus_here) {  // the controller's cursor starts on this tab (SetKeyboardFocusHere skips tabs: no tab stop)
-                ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+                ImGuiID id = ImGui::GetItemID();
+                if (id) ImGui::SetFocusID(id, ImGui::GetCurrentWindow());
                 ImGui::SetNavCursorVisible(true);
                 // a few frames: the page's child window appearing makes ImGui pick its first widget once it's laid out
                 if (++g_focus_frames >= 4) g_focus_tab = -99, g_focus_frames = 0;
@@ -1519,10 +1527,10 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         if (g_inited) { pthread_mutex_lock(&q_lock); q_events.clear(); pthread_mutex_unlock(&q_lock); }
         return;
     }
+    g_menu_init_h = (float)th;  // bake Karla for this swapchain height (Apple used to skip this)
 #ifdef __APPLE__
     if (!g_inited) init(dev);
 #else
-    g_menu_init_h = (float)th;
     if (!g_inited && !g_init_failed) init();
 #endif
     if (!g_inited || !g_ctx) return;

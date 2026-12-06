@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "nvn.h"
+#include "backend.h"
 
 #define SHADOW_K 8                                                  // shadow bytes per byte of the game's memory
 #define SHADOW_PAGE 0x10000ull                                      // (game bytes)
@@ -493,7 +494,12 @@ NVN(nvnCommandBufferGetCopyRowStride) { RET(copy_row_stride); }
 NVN(nvnCommandBufferGetCopyImageStride) { RET(copy_image_stride); }
 
 // ---- clears
-NVN(nvnCommandBufferClearColor) { record_copy(c, CMD_CLEAR_COLOR, 2, 16); }
+NVN(nvnCommandBufferClearColor) {
+    // kind 0 (float): the guest's x6 is not an argument of this call and holds whatever the caller left there - the
+    // renderer reads x[5] as the kind (ClearColori/ui set 1/2), so it must be written here or fs[kind] runs off the end.
+    CmdRec *r = record_copy(c, CMD_CLEAR_COLOR, 2, 16);
+    r->x[5] = 0;
+}
 NVN(nvnCommandBufferClearColori) { CmdRec *r = record_copy(c, CMD_CLEAR_COLOR, 2, 16); r->x[5] = 1; }
 NVN(nvnCommandBufferClearColorui) { CmdRec *r = record_copy(c, CMD_CLEAR_COLOR, 2, 16); r->x[5] = 2; }
 PLAIN(nvnCommandBufferClearDepthStencil, CMD_CLEAR_DEPTH_STENCIL)
@@ -640,8 +646,7 @@ NVN(nvnCommandBufferUpdateUniformBuffer) {
         }
     }
 #ifdef __ANDROID__
-    extern void vk_ubo_inline_mark(uint64_t addr, uint64_t size);
-    vk_ubo_inline_mark(A(1) + A(3), A(4));  // (that range stays copied per draw: vulkan/exec.c ubo_direct)
+    gfx_ubo_inline_mark(A(1) + A(3), A(4));  // (that range stays copied per draw: vulkan/exec.c ubo_direct)
 #endif
     record_copy(c, CMD_UPDATE_UNIFORM_BUFFER, 5, (uint32_t)A(4));
 }

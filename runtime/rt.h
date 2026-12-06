@@ -16,42 +16,64 @@ void rt_fatal_message(const char *format, ...) __attribute__((noreturn, format(p
 #endif
 
 // ---- address space layout (guest addresses == host addresses)
-// macOS reserves 0x2_0000_0000-0x70_0000_0000, and guest addresses must fit in 39 bits, so the
-// guest lives in a 12.5 GB window at 0x70_0000_0000 claimed at startup (see main.c).
-#ifdef __ANDROID__
-// Android: the window starts wherever the app process has room, chosen at startup (runtime/platform/android.c,
-// android/common/guest_window.h); inside it, the same layout. The game code is generated with gen.py --dyn-base.
-extern uint64_t g_guest_lo;
+// macOS reserves 0x2_0000_0000-0x70_0000_0000, and guest addresses must fit in 39 bits, so the guest lives in a
+// 12.5 GB window at 0x70_0000_0000 claimed at startup (see main.c). LARECOMP_DYN_BASE (Android/iOS, or DYN_BASE=1 on
+// the desktop): the window starts where the process has room, picked at startup; the offsets inside it are constants.
+// iOS packs the same regions into 5.25 GB: an iOS process has 58 GB of address space but only a few gaps of a few GB,
+// and where they are differs by device and version (runtime/platform/ios.c plat_place_guest).
 #define GUEST_CANON  0x7000000000ull   // where the desktop's window starts (the game code's own addresses)
+#if LARECOMP_DYN_BASE
+extern uint64_t g_guest_lo;
 #define GUEST_LO     g_guest_lo
-#define GUEST_HI     (GUEST_LO + 0x320000000ull)
-#define MAIN_BASE    (GUEST_LO + 0x0000000000ull)
-#define SDK_BASE     (GUEST_LO + 0x0004000000ull)
-#define HLE_BASE     (GUEST_LO + 0x0080000000ull)
-#define HLE_SIZE     0x0000100000ull
-#define TLS_BASE     (GUEST_LO + 0x0090000000ull)
-#define TLS_SIZE     0x0000100000ull
-#define HLE_HEAP     (GUEST_LO + 0x0092000000ull)
-#define HLE_HEAP_SIZE 0x000E000000ull
-#define ALIAS_BASE   (GUEST_LO + 0x0100000000ull)
-#define ALIAS_SIZE   0x0100000000ull
-#define HEAP_BASE    (GUEST_LO + 0x0240000000ull)
-#define HEAP_MAX     0x00D0000000ull
 #else
-#define GUEST_LO     0x7000000000ull
-#define GUEST_HI     0x7320000000ull
-#define MAIN_BASE    0x7000000000ull
-#define SDK_BASE     0x7004000000ull
-#define HLE_BASE     0x7080000000ull   // fake addresses for host-implemented functions
-#define HLE_SIZE     0x0000100000ull
-#define TLS_BASE     0x7090000000ull
-#define TLS_SIZE     0x0000100000ull
-#define HLE_HEAP     0x7092000000ull   // guest-visible memory owned by host code
-#define HLE_HEAP_SIZE 0x000E000000ull
-#define ALIAS_BASE   0x7100000000ull   // alias region (svcMapMemory targets)
-#define ALIAS_SIZE   0x0100000000ull
-#define HEAP_BASE    0x7240000000ull
-#define HEAP_MAX     0x00D0000000ull   // 3.25 GB
+#define GUEST_LO     GUEST_CANON
+#endif
+#if PLAT_IOS
+#define GUEST_SIZE       0x0150000000ull                 // 5.25 GB
+#define HLE_OFF          0x0008000000ull
+#define TLS_OFF          (HLE_OFF + 0x0001000000ull)
+#define HLE_HEAP_OFF     (HLE_OFF + 0x0002000000ull)
+#define HEAP_OFF         0x0018000000ull
+#define GUEST_STACK_OFF  0x00E8000000ull
+#define ALIAS_SIZE       0x0020000000ull                 // 512 MB
+#define ALIAS_OFF        (GUEST_SIZE - ALIAS_SIZE)        // after the stacks
+#else
+#define GUEST_SIZE       0x0320000000ull                 // 12.5 GB, the Switch's spacing
+#define HLE_OFF          0x0080000000ull
+#define TLS_OFF          0x0090000000ull
+#define HLE_HEAP_OFF     0x0092000000ull
+#define HEAP_OFF         0x0240000000ull
+#define GUEST_STACK_OFF  0x0200000000ull
+#define ALIAS_SIZE       0x0100000000ull
+#define ALIAS_OFF        0x0100000000ull                 // between HLE and the stacks
+#endif
+#define GUEST_HI         (GUEST_LO + GUEST_SIZE)
+#define MAIN_BASE        (GUEST_LO + 0x0000000000ull)
+#define SDK_BASE         (GUEST_LO + 0x0004000000ull)
+#define HLE_BASE         (GUEST_LO + HLE_OFF)            // fake addresses for host-implemented functions
+#define HLE_SIZE         0x0000100000ull
+#define TLS_BASE         (GUEST_LO + TLS_OFF)
+#define TLS_SIZE         0x0000100000ull
+#define HLE_HEAP         (GUEST_LO + HLE_HEAP_OFF)       // guest-visible memory owned by host code
+#define HLE_HEAP_SIZE    0x000E000000ull
+#define ALIAS_BASE       (GUEST_LO + ALIAS_OFF)          // alias region (svcMapMemory targets)
+#define HEAP_BASE        (GUEST_LO + HEAP_OFF)
+#define GUEST_STACK_BASE (GUEST_LO + GUEST_STACK_OFF)
+#define HEAP_MAX         0x00D0000000ull                 // 3.25 GB
+// (no region over another; the stacks' end is kernel.h's STACK_SIZE)
+_Static_assert(HLE_OFF + HLE_SIZE <= TLS_OFF && TLS_OFF + TLS_SIZE <= HLE_HEAP_OFF &&
+               HLE_HEAP_OFF + HLE_HEAP_SIZE <= HEAP_OFF, "the HLE regions overlap");
+_Static_assert(ALIAS_OFF >= HEAP_OFF + HEAP_MAX || ALIAS_OFF + ALIAS_SIZE <= HEAP_OFF, "the alias region runs into the heap");
+_Static_assert(HEAP_OFF + HEAP_MAX <= GUEST_STACK_OFF || GUEST_STACK_OFF + 0x0040000000ull <= HEAP_OFF,
+               "the heap runs into the stacks");
+_Static_assert(ALIAS_OFF + ALIAS_SIZE <= GUEST_SIZE && HEAP_OFF + HEAP_MAX <= GUEST_SIZE, "past the window's end");
+#if PLAT_IOS
+// The host-owned unit-heap buffers go in the 128 MB gap between the stacks (end 0x1280_0000) and the alias region.
+#define GUEST_ARENA_BASE (GUEST_LO + 0x128000000ull)
+#define GUEST_ARENA_SIZE 0x00800000ull
+#else
+#define GUEST_ARENA_BASE (HEAP_BASE + HEAP_MAX)
+#define GUEST_ARENA_SIZE (GUEST_HI - GUEST_ARENA_BASE)
 #endif
 
 // ---- loader.c

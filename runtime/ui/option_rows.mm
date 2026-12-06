@@ -260,9 +260,11 @@ static bool row_item(Row &r, bool *hovered = NULL, bool *focused = NULL) {
     ImGui::EndDisabled();
     if (g_take_first && !r.off) {  // (opt_focus_first)
         g_take_first = false;
-        ImGui::SetFocusID(r.id, ImGui::GetCurrentWindow());
-        ImGui::SetNavCursorVisible(true);
-        ImGui::SetScrollHereY(0.2f);
+        if (r.id) ImGui::SetFocusID(r.id, ImGui::GetCurrentWindow());
+        if (r.id) {
+            ImGui::SetNavCursorVisible(true);
+            ImGui::SetScrollHereY(0.2f);
+        }
     }
     ImDrawList *dl = ImGui::GetWindowDrawList();
     if (held || hov) dl->AddRectFilled(r.a, r.b, held ? IM_COL32(216, 224, 201, 14) : col::room_hover);
@@ -592,7 +594,10 @@ bool opt_card(const char *name, const char *detail, int ic, const char *count, c
     ImGui::EndDisabled();
     if (g_take_first && !off) {
         g_take_first = false;
-        ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+        {
+            ImGuiID id = ImGui::GetItemID();
+            if (id) ImGui::SetFocusID(id, ImGui::GetCurrentWindow());
+        }
         ImGui::SetNavCursorVisible(true);
     }
     ImGui::PopID();

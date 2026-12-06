@@ -291,7 +291,8 @@ static void attr_load(Ctx *c, int dst, uint32_t addr, const char *idx) {
             c->in_attr_mask |= 1u << a;
             c->vs_in_comp[a] |= 1u << comp;
             int kind = c->key ? c->key->attr_kind[a] : 0;
-            if (kind == 0) sprintf(e, "as_type<uint>(in.a%d[%d])", a, comp);
+            if (kind == 3 || kind == 4) sprintf(e, "as_type<uint>(float(in.a%d[%d]))", a, comp);
+            else if (kind == 0) sprintf(e, "as_type<uint>(in.a%d[%d])", a, comp);
             else sprintf(e, "as_type<uint>(in.a%d[%d])", a, comp);
         } else if (addr == 0x2F8) { c->uses_iid = true; strcpy(e, "iid"); }
         else if (addr == 0x2FC) { c->uses_vid = true; strcpy(e, "vid"); }
@@ -601,7 +602,8 @@ static const char *RSC2(Ctx *c, int slot, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(inner, sizeof inner, fmt, ap);
     va_end(ap);
-    if (c->stage == STAGE_VERTEX && !c->glsl) { snprintf(o, 1024, "%s", inner); return o; }  // (MSL: no table there)
+    // (GLSL vertex shaders have no rscale table; MSL vertex shaders bind buffer 18 too - item M1a-3.4.)
+    if (c->stage == STAGE_VERTEX && c->glsl) { snprintf(o, 1024, "%s", inner); return o; }
     c->uses_rscale = true;
     snprintf(o, 1024, "rsc(%s, rscale[%d])", inner, slot + 1);
     return o;
@@ -615,6 +617,22 @@ static const char *off_scale(Ctx *c, int slot, int comps) {
     char *o = bufs[bi++ & 3];
     c->uses_rscale = true;
     snprintf(o, 48, " * rscale[%d].%s", slot + 1, comps == 1 ? "x" : "xy");
+    return o;
+}
+
+// MSL 2D sample coordinates: in vertex shaders rounded to 1/256 of a guest texel, as the Switch's texture unit takes
+// them (the MSL side of glsl_sample's VS snap; the terrain height tiles' shared edges, issue #21). `lod` is the
+// explicit level expression the sample uses. Elsewhere the plain coordinate.
+static const char *MSUV2(Ctx *c, int slot, const char *lod, const char *x, const char *y) {
+    static char bufs[4][1200];
+    static int bi;
+    char *o = bufs[bi++ & 3];
+    if (c->stage == STAGE_VERTEX) {
+        c->uses_rscale = true;
+        snprintf(o, 1200, "snap_vs2(float2(%s, %s), t%d, uint(%s), rscale[%d].xy)", x, y, slot, lod ? lod : "0", slot + 1);
+    } else {
+        snprintf(o, 1200, "float2(%s, %s)", x, y);
+    }
     return o;
 }
 
@@ -840,33 +858,35 @@ static void emit_texs(Ctx *c, uint64_t w, bool fetch) {
         return;
     }
     if (!fetch) {
+        // Vertex stages have no implicit LOD: the Switch samples level 0 (as glsl_sample forces for GLSL).
+        const char *lv0 = c->stage != STAGE_FRAGMENT ? ", level(0)" : "";
         switch (info) {
         case 0: slot = tex_slot(c, index, TEXTYPE_1D, false, false);
-            sprintf(call, "t%d.sample(s%d, %s)", slot, slot, F(A)); break;
+            sprintf(call, "t%d.sample(s%d, %s%s)", slot, slot, F(A), lv0); break;
         case 1: slot = tex_slot(c, index, TEXTYPE_2D, false, false);
-            sprintf(call, "t%d.sample(s%d, float2(%s, %s))", slot, slot, F(A), F(Bv)); break;
+            sprintf(call, "t%d.sample(s%d, %s%s)", slot, slot, MSUV2(c, slot, "0.0f", F(A), F(Bv)), lv0); break;
         case 2: slot = tex_slot(c, index, TEXTYPE_2D, false, false);
-            sprintf(call, "t%d.sample(s%d, float2(%s, %s), level(0))", slot, slot, F(A), F(Bv)); break;
+            sprintf(call, "t%d.sample(s%d, %s, level(0))", slot, slot, MSUV2(c, slot, "0.0f", F(A), F(Bv))); break;
         case 3: slot = tex_slot(c, index, TEXTYPE_2D, false, false);
-            sprintf(call, "t%d.sample(s%d, float2(%s, %s), level(%s))", slot, slot, F(A), F(A1), F(Bv)); break;
+            sprintf(call, "t%d.sample(s%d, %s, level(%s))", slot, slot, MSUV2(c, slot, F(Bv), F(A), F(A1)), F(Bv)); break;
         case 4: slot = tex_slot(c, index, TEXTYPE_2D, true, false);
-            sprintf(call, "float4(t%d.sample_compare(s%d, float2(%s, %s), %s))", slot, slot, F(A), F(A1), F(Bv)); break;
+            sprintf(call, "float4(t%d.sample_compare(s%d, float2(%s, %s), %s%s))", slot, slot, F(A), F(A1), F(Bv), lv0); break;
         case 5: slot = tex_slot(c, index, TEXTYPE_2D, true, false);
             sprintf(call, "float4(t%d.sample_compare(s%d, float2(%s, %s), %s, level(%s)))", slot, slot, F(A), F(A1), F(B1), F(Bv)); break;
         case 6: slot = tex_slot(c, index, TEXTYPE_2D, true, false);
             sprintf(call, "float4(t%d.sample_compare(s%d, float2(%s, %s), %s, level(0)))", slot, slot, F(A), F(A1), F(Bv)); break;
         case 7: slot = tex_slot(c, index, TEXTYPE_2D_ARRAY, false, true);
-            sprintf(call, "t%d.sample(s%d, float2(%s, %s), %s)", slot, slot, F(A1), F(Bv), ALAYER(A, slot)); break;
+            sprintf(call, "t%d.sample(s%d, %s, %s%s)", slot, slot, MSUV2(c, slot, "0.0f", F(A1), F(Bv)), ALAYER(A, slot), lv0); break;
         case 8: slot = tex_slot(c, index, TEXTYPE_2D_ARRAY, false, true);
-            sprintf(call, "t%d.sample(s%d, float2(%s, %s), %s, level(0))", slot, slot, F(A1), F(Bv), ALAYER(A, slot)); break;
+            sprintf(call, "t%d.sample(s%d, %s, %s, level(0))", slot, slot, MSUV2(c, slot, "0.0f", F(A1), F(Bv)), ALAYER(A, slot)); break;
         case 9: slot = tex_slot(c, index, TEXTYPE_2D_ARRAY, true, true);
             sprintf(call, "float4(t%d.sample_compare(s%d, float2(%s, %s), %s, %s, level(0)))", slot, slot, F(A1), F(Bv), A, F(B1)); break;
         case 10: slot = tex_slot(c, index, TEXTYPE_3D, false, false);
-            sprintf(call, "t%d.sample(s%d, float3(%s, %s, %s))", slot, slot, F(A), F(A1), F(Bv)); break;
+            sprintf(call, "t%d.sample(s%d, float3(%s, %s, %s)%s)", slot, slot, F(A), F(A1), F(Bv), lv0); break;
         case 11: slot = tex_slot(c, index, TEXTYPE_3D, false, false);
             sprintf(call, "t%d.sample(s%d, float3(%s, %s, %s), level(0))", slot, slot, F(A), F(A1), F(Bv)); break;
         case 12: slot = tex_slot(c, index, TEXTYPE_CUBE, false, false);
-            sprintf(call, "t%d.sample(s%d, float3(%s, %s, %s))", slot, slot, F(A), F(A1), F(Bv)); break;
+            sprintf(call, "t%d.sample(s%d, float3(%s, %s, %s)%s)", slot, slot, F(A), F(A1), F(Bv), lv0); break;
         case 13: slot = tex_slot(c, index, TEXTYPE_CUBE, false, false);
             sprintf(call, "t%d.sample(s%d, float3(%s, %s, %s), level(%s))", slot, slot, F(A), F(A1), F(Bv), F(B1)); break;
         default: fail(c, "texs info %d", info); return;
@@ -942,17 +962,34 @@ static void emit_tex(Ctx *c, uint64_t w, bool bindless) {
         strcat(coords, tmp);
     }
     int pr = b;
-    char lod[96] = "", dref[64] = "", off[128] = "";
+    char lod[96] = "", lod_expr[64] = "0.0f", dref[64] = "", off[128] = "";
     if (lod_mode == 2 || lod_mode == 3 || lod_mode == 6 || lod_mode == 7) {
         c->reg_used[pr] = 1;
-        sprintf(lod, lod_mode == 2 || lod_mode == 6 ? ", bias(as_type<float>(r%d))" : ", level(as_type<float>(r%d))", pr);
+        sprintf(lod_expr, "as_type<float>(r%d)", pr);
+        // (vertex stages have no bias: the Switch's texture unit takes it as the explicit level, as glsl_sample does)
+        if (c->stage != STAGE_FRAGMENT) sprintf(lod, ", level(%s)", lod_expr);
+        else sprintf(lod, lod_mode == 2 || lod_mode == 6 ? ", bias(%s)" : ", level(%s)", lod_expr);
         pr++;
     } else if (lod_mode == 1) {
         strcpy(lod, ", level(0)");
+    } else if (c->stage != STAGE_FRAGMENT) {
+        strcpy(lod, ", level(0)");
+    }
+    // Vertex 2D lookups rounded to 1/256 of a guest texel (M1a-3.3; the terrain height tiles' shared edges).
+    if (c->stage == STAGE_VERTEX && !dc && target == 1) {
+        char snapped[1600];
+        snprintf(snapped, sizeof snapped, "snap_vs2(float2(%s), t%d, uint(%s), rscale[%d].xy)", coords, slot, lod_expr, slot + 1);
+        snprintf(coords, sizeof coords, "%s", snapped);
+        c->uses_rscale = true;
     }
     if (aoffi) {
         c->reg_used[pr] = 1;
-        sprintf(off, ", int2(int(r%d << 28) >> 28, int(r%d << 24) >> 28)", pr, pr);
+        // Metal's sample offset is int / int2 / int3 after the coordinate's dimension; cube samples have no offset
+        // at all (a TEX with an offset on a cube would not compile: "no matching member function for call to
+        // 'sample'"). 3D offsets also carry a z of 0 (the Maxwell immediate offset is 2D).
+        if (target == 2) sprintf(off, ", int3(int(r%d << 28) >> 28, int(r%d << 24) >> 28, 0)", pr, pr);
+        else if (target == 0) sprintf(off, ", int(int(r%d << 28) >> 28)", pr);
+        else if (target != 3) sprintf(off, ", int2(int(r%d << 28) >> 28, int(r%d << 24) >> 28)", pr, pr);
         pr++;
     }
     if (dc) { c->reg_used[pr] = 1; sprintf(dref, "as_type<float>(r%d)", pr); pr++; }
@@ -1010,6 +1047,12 @@ static void emit_tld4(Ctx *c, uint64_t w) {
         sprintf(tmp, "%sas_type<float>(r%d)", i ? ", " : "", ar + i);
         c->reg_used[ar + i] = 1;
         strcat(coords, tmp);
+    }
+    if (ncoord == 2) {  // (M1a-3.3) the Switch's 1/256 texel rounding + a quarter texel, as glsl_gather does
+        char snapped[1600];
+        snprintf(snapped, sizeof snapped, "snap_gather2(float2(%s), t%d, rscale[%d].xy)", coords, slot, slot + 1);
+        snprintf(coords, sizeof coords, "%s", snapped);
+        c->uses_rscale = true;
     }
     int pr = b;
     char dref[64] = "", off[128] = "";
@@ -1069,13 +1112,15 @@ static void emit_tld4s(Ctx *c, uint64_t w) {
         return;
     }
     const char *cname = comp == 1 ? "component::y" : comp == 2 ? "component::z" : comp == 3 ? "component::w" : "component::x";
+    char xy[1024];
+    snprintf(xy, sizeof xy, "snap_gather2(float2(as_type<float>(%s), as_type<float>(%s)), t%d, rscale[%d].xy)", X, Y,
+             slot, slot + 1);
+    c->uses_rscale = true;  // (M1a-3.3) the same 1/256 + 0.25 gather nudge as glsl_gather
     char call[1024];
     if (D)
-        sprintf(call, "t%d.gather_compare(s%d, float2(as_type<float>(%s), as_type<float>(%s)), %s%s%s)", slot, slot, X, Y, drv,
-                O ? ", " : "", offv);
+        sprintf(call, "t%d.gather_compare(s%d, %s, %s%s%s)", slot, slot, xy, drv, O ? ", " : "", offv);
     else
-        sprintf(call, "t%d.gather(s%d, float2(as_type<float>(%s), as_type<float>(%s)), %s, %s)", slot, slot, X, Y,
-                O ? offv : "int2(0)", cname);
+        sprintf(call, "t%d.gather(s%d, %s, %s, %s)", slot, slot, xy, O ? offv : "int2(0)", cname);
     write_tex_result(c, slot, call, 0xf, d0, d1, true, f16);
 }
 
@@ -1194,6 +1239,13 @@ static void emit_tmml(Ctx *c, uint64_t w, bool bindless, uint32_t pc) {
         sp(&c->body, "    { float2 lod = textureQueryLod(t%d, %s);\n"
                      "      uint4 q = uint4(uint(max(lod.x * 256.0f, 0.0f)), uint(max(lod.y * 256.0f, 0.0f)), 0u, 0u);\n",
            slot, coords);
+    } else if (!c->glsl && c->stage == STAGE_FRAGMENT && !c->info->tex[slot].shadow) {
+        // Metal's own LOD query: clamped and unclamped, both as unsigned 24.8 (the same two values textureQueryLod
+        // gives the GLSL path). Metal's array overloads take no layer argument: the layer doesn't affect the LOD.
+        sp(&c->body, "    { float2 lod = float2(t%d.calculate_clamped_lod(s%d, %s), "
+                     "t%d.calculate_unclamped_lod(s%d, %s));\n"
+                     "      uint4 q = uint4(uint(max(lod.x * 256.0f, 0.0f)), uint(max(lod.y * 256.0f, 0.0f)), 0u, 0u);\n",
+           slot, slot, coords, slot, slot, coords);
     } else {
         sp(&c->body, "    { uint4 q = uint4(0u, 0u, 0u, 0u);\n");
     }
@@ -1361,7 +1413,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
                 if (mask & (1u << i)) { c->reg_used[d + n] = 1; sp(&c->body, "      r%d = q[%d];\n", d + n, i); n++; }
             sp(&c->body, "    }\n");
         } else if (qt == 1) {  // dimension
-            if (c->stage != STAGE_VERTEX) {  // report the guest size of scaled allocations
+            if (c->stage != STAGE_VERTEX || !c->glsl) {  // report the guest size of scaled allocations (MSL vertex too)
                 c->uses_rscale = true;
                 sp(&c->body, "    { uint lv = %s; uint4 q = uint4(uint(round(float(t%d.get_width(lv)) / rscale[%d].x)), "
                    "uint(round(float(t%d.get_height(lv)) / rscale[%d].y)), 1, t%d.get_num_mip_levels());\n",
@@ -3105,6 +3157,8 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         if (key && key->flip_y) sp(&s, "  gl_Position.y = -gl_Position.y;\n");
         if (key && key->flip_x) sp(&s, "  gl_Position.x = -gl_Position.x;\n");
         if (key && key->depth_minus_one) sp(&s, "  gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;\n");
+        if (key && key->depth16_quant) sp(&s, "  gl_Position.z = floor(gl_Position.z * 65535.0f + 0.5f) / 65535.0f;\n");
+        else if (key && key->depth24_quant) sp(&s, "  gl_Position.z = floor(gl_Position.z * 16777215.0f + 0.5f) / 16777215.0f;\n");
     } else if (stage == STAGE_FRAGMENT) {
         int r = 0;
         for (int rt = 0; rt < 8; rt++) {
@@ -3138,6 +3192,8 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         if (c->omap_depth) {
             if (c->reg_used[r + 1]) sp(&s, "  gl_FragDepth = as_f(r%d);\n", r + 1);
             else sp(&s, "  gl_FragDepth = gl_FragCoord.z;\n");
+            if (key && key->depth16_quant) sp(&s, "  gl_FragDepth = floor(gl_FragDepth * 65535.0f + 0.5f) / 65535.0f;\n");
+        else if (key && key->depth24_quant) sp(&s, "  gl_FragDepth = floor(gl_FragDepth * 16777215.0f + 0.5f) / 16777215.0f;\n");
         }
     }
     sp(&s, "}\n");
@@ -3239,7 +3295,7 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
     static int annotate = -1;
     if (annotate < 0) annotate = getenv("LARECOMP_SAVE_MSL") != NULL;
     c->branchy = any_branch;
-    if (c->glsl && any_branch && maxwell_static_stacks) {
+    if (any_branch && maxwell_static_stacks) {  // (GLSL and MSL: M1a-3.5)
         c->flow_to = malloc(end * sizeof *c->flow_to + 4);
         c->static_stacks = c->flow_to && resolve_stacks(c, (const uint64_t *)code, end, c->flow_to);
     }
@@ -3283,6 +3339,10 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
     sp(&s, "static inline uint bfi(uint ins, uint ctl, uint base) { uint pos = ctl & 0xFFu, len = (ctl >> 8) & 0xFFu; if (len == 0u || pos >= 32u) return base; return insert_bits(base, ins, pos, min(len, 32u - pos)); }\n");
     sp(&s, "static inline float fswzadd(float a, float b, uint swz, uint lane) { uint m = (swz >> ((lane & 3u) * 2u)) & 3u; float ma = m == 1u ? -1.0f : (m == 3u ? 0.0f : 1.0f); float mb = m == 2u ? -1.0f : 1.0f; return a * ma + b * mb; }\n");
     sp(&s, "static inline uint2 rsc(uint2 c, float4 s) { return (s.x == 1.0f && s.y == 1.0f) ? c : uint2(floor((float2(c) + 0.5f) * s.xy)); }\n");
+    // BOTW's Switch-texel-unit rounding, the MSL side of glsl_sample's VS snap and glsl_gather's 1/256 + 0.25 nudge:
+    // the texture is the allocation (possibly render-scaled), so the guest texel size is get_width(lv) / rscale.
+    sp(&s, "template <typename T> static inline float2 snap_vs2(float2 uv, T t, uint lv, float2 rs) { float2 sz = float2(t.get_width(lv), t.get_height(lv)) / rs; return floor(uv * sz * 256.0f + 0.5f) / (sz * 256.0f); }\n");
+    sp(&s, "template <typename T> static inline float2 snap_gather2(float2 uv, T t, float2 rs) { float2 sz = float2(t.get_width(0), t.get_height(0)) / rs; return (floor(uv * sz * 256.0f + 0.5f) + 0.25f) / (sz * 256.0f); }\n");
     sp(&s, "static inline float2 hx(uint v, uint swz) { if (swz == 1u) return float2(as_type<float>(v)); float2 h = float2(as_type<half2>(v)); return swz == 2u ? h.xx : swz == 3u ? h.yy : h; }\n");
     // merges on half2 lanes rather than with integer masks: on an M1 (macOS 15.0.1) the Metal compiler miscompiled
     // (old & 0xFFFF0000u) | lo in Link's body shader - the merged low half read back as a constant 512.0 and Link
@@ -3296,7 +3356,8 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
         for (int i = 0; i < 32; i++) {
             if (!(c->in_attr_mask & (1u << i))) continue;
             int kind = key ? key->attr_kind[i] : 0;
-            sp(&s, "  %s4 a%d [[attribute(%d)]];\n", kind == 1 ? "int" : kind == 2 ? "uint" : "float", i, i);
+            sp(&s, "  %s4 a%d [[attribute(%d)]];\n",
+               (kind == 1 || kind == 3) ? "int" : (kind == 2 || kind == 4) ? "uint" : "float", i, i);
         }
         sp(&s, "};\n");
         sp(&s, "struct VOut {\n  float4 pos [[position, invariant]];\n");  // depth pre-pass + EQUAL test needs identical positions
@@ -3316,7 +3377,9 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
         for (int rt = 0; rt < 8; rt++) {
             if (!((c->omap_target >> (rt * 4)) & 0xF)) continue;
             int kind = key ? key->rt_kind[rt] : 0;
-            sp(&s, "  %s4 c%d [[color(%d)]];\n", RT_SINT(kind) ? "int" : RT_UINT(kind) ? "uint" : "float", rt, rt);
+            // color_remap[i]=i identity (draw() always inits); non-identity sticky encoder slot.
+            int metal_rt = (key && key->color_remap[rt] < 8) ? (int)key->color_remap[rt] : rt;
+            sp(&s, "  %s4 c%d [[color(%d)]];\n", RT_SINT(kind) ? "int" : RT_UINT(kind) ? "uint" : "float", rt, metal_rt);
         }
         if (c->omap_depth) { sp(&s, "  float depth [[depth(any)]];\n"); info->writes_depth = true; }
         sp(&s, "};\n");
@@ -3334,8 +3397,16 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
         }
         sp(&args, ", device uchar *gmem [[buffer(%d)]]", GMEM_BUFFER_INDEX);
     }
-    if (c->uses_rscale && stage != STAGE_VERTEX) {
-        sp(&args, ", constant float4 *rscale [[buffer(18)]]");
+    if (c->uses_rscale) {  // (MSL vertex shaders bind it too: scaled render targets; M1a-3.4)
+        int slot = 18;  // (fragment/compute: the renderer's RSCALE_BUFFER_INDEX)
+        if (stage == STAGE_VERTEX) {  // (no fixed slot: 18 + stream 0..11 are the vertex streams and 17 is gmem)
+            slot = -1;
+            for (int i = 2; i < 17 && slot < 0; i++) if (!(info->cbuf_mask & (1u << i))) slot = i;
+            for (int i = 0; i < 2 && slot < 0; i++) if (!(info->cbuf_mask & (1u << i))) slot = i;
+            if (slot < 0) slot = 2;  // (unreachable: the game leaves cbuf slots free)
+            info->vs_rscale_slot = (int8_t)slot;
+        }
+        sp(&args, ", constant float4 *rscale [[buffer(%d)]]", slot);
         info->uses_rscale = true;
     }
     // Runtime highlight (e.g. golden unchecked pots): fragment shaders writing a float color target 0 get a
@@ -3345,12 +3416,30 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
         sp(&args, ", constant float4 *ltint [[buffer(19)]]");
         info->uses_tint = true;
     }
+    // Metal has 16 sampler slots a stage (textures: 31). Up to 16 textures, texture i samples with sampler i. With
+    // more, the samplers come as one array of the 16 slots and a table (buffer SMAP_BUFFER_INDEX) names each texture's
+    // slot: the Metal renderer puts each distinct sampler state the draw uses in a slot of its own (renderer.m
+    // sampler_slots), so every texture keeps its own filtering and wrapping.
+    bool smap = info->ntex > MSL_MAX_SAMPLERS;
+    if (smap && stage == STAGE_VERTEX) {  // (Metal vertex stages can't take the array: refused, as in LASRecomp)
+        free(args.buf);
+        free(s.buf);
+        fail(c, "%d textures in a vertex shader (Metal: %d samplers)", info->ntex, MSL_MAX_SAMPLERS);
+        free(c);
+        return info;
+    }
     for (int i = 0; i < info->ntex; i++) {
         ShaderTexture *t = &info->tex[i];
         const char *tn = tex_type_name(t->type);
-        if (t->shadow) sp(&args, ", depth%s<float> t%d [[texture(%d)]], sampler s%d [[sampler(%d)]]", tn, i, i, i, i);
-        else sp(&args, ", texture%s<float> t%d [[texture(%d)]], sampler s%d [[sampler(%d)]]", tn, i, i, i, i);
+        if (t->shadow) sp(&args, ", depth%s<float> t%d [[texture(%d)]]", tn, i, i);
+        else sp(&args, ", texture%s<float> t%d [[texture(%d)]]", tn, i, i);
+        if (!smap) sp(&args, ", sampler s%d [[sampler(%d)]]", i, i);
     }
+    if (smap)
+        sp(&args, ", constant uint *smap [[buffer(%d)]], array<sampler, %d> ss [[sampler(0)]]", SMAP_BUFFER_INDEX,
+           MSL_MAX_SAMPLERS);
+    if (stage == STAGE_FRAGMENT && key && key->soft_depth_cmp)
+        sp(&args, ", texture2d<float> soft_d [[texture(%d)]]", SOFT_DEPTH_TEX_INDEX);
     if (stage == STAGE_VERTEX) {
         sp(&s, "vertex VOut main0(VIn in [[stage_in]], uint vid [[vertex_id]], uint iid [[instance_id]]%s%s) {\n",
            (maxwell_dbg_vs && blob == maxwell_dbg_vs) ? ", device float4 *dbgout [[buffer(29)]]" : "",
@@ -3366,6 +3455,8 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
            args.buf ? args.buf : "");
     }
     free(args.buf);
+    if (smap)
+        for (int i = 0; i < info->ntex; i++) sp(&s, "  sampler s%d = ss[smap[%d]];\n", i, i);
     for (int i = 0; i < 256; i++)
         if (c->reg_used[i]) sp(&s, "  uint r%d = 0;\n", i);
     for (int i = 0; i < 7; i++)
@@ -3374,7 +3465,85 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
     if (c->uses_local) sp(&s, "  const uint lmask_ = %uu; uint lmem[%u] = {};\n", lmem_words(c) - 1, lmem_words(c));
     if (c->uses_shared) sp(&s, "  threadgroup uint smem[%d];\n", SMEM_WORDS);
     if (dbg) sp(&s, maxwell_dbg_pc == 0xffffffffu ? "  float dbgv = 1.0f;\n" : "  float dbgv = -1.0f;\n");
-    if (any_branch) {
+    // Soft Equal/NotEqual: sample the bound material-ID depth at the pixel and discard (hardware depth forced Always).
+    if (stage == STAGE_FRAGMENT && key && key->soft_depth_cmp) {
+        sp(&s, "  {\n");
+        /* in.pos.xy is Metal framebuffer pixels (top-left), same space as the depth blit.
+           Matid soft (0x32) uses this path successfully — default has no Y flip.
+           LARECOMP_SOFT_DEPTH_FLIP_Y=1 mirrors Y for A/B only. */
+        if (getenv("LARECOMP_SOFT_DEPTH_FLIP_Y")) {
+            sp(&s, "    float2 _sp = float2(in.pos.x, float(soft_d.get_height()) - in.pos.y);\n");
+            sp(&s, "    _sp = clamp(_sp, float2(0), float2(soft_d.get_width(), soft_d.get_height()) - 1.0f);\n");
+        } else {
+            sp(&s, "    float2 _sp = clamp(in.pos.xy, float2(0), float2(soft_d.get_width(), soft_d.get_height()) - 1.0f);\n");
+        }
+        sp(&s, "    uint2 _pc = uint2(_sp);\n");
+        sp(&s, "    float _zd = soft_d.read(_pc).x;\n");
+        if (key->soft_depth_mode == 2) {
+            /* Relative abs eps on R32Float depth copy. Defaults tuned between bit-exact (miss) and unorm16 (wash). */
+            const char *ea = getenv("LARECOMP_SOFT_DEPTH_D34_EPS");
+            const char *er = getenv("LARECOMP_SOFT_DEPTH_D34_REL");
+            float eps_abs = ea ? (float)atof(ea) : 1e-7f;
+            float eps_rel = er ? (float)atof(er) : 1e-6f;
+            if (eps_abs < 0) eps_abs = 1e-7f;
+            if (eps_rel < 0) eps_rel = 1e-6f;
+            sp(&s, "    float _iz = in.pos.z;\n");
+            sp(&s, "    float _dz = fabs(_zd - _iz);\n");
+            sp(&s, "    float _eps = max(%.8ff, %.8ff * max(max(fabs(_zd), fabs(_iz)), 1e-6f));\n", eps_abs, eps_rel);
+            if (key->soft_depth_cmp == 3) sp(&s, "    if (_dz > _eps) discard_fragment();\n");
+            else if (key->soft_depth_cmp == 6) sp(&s, "    if (_dz <= _eps) discard_fragment();\n");
+            else sp(&s, "    (void)_dz; (void)_eps;\n");
+        } else if (key->soft_depth_mode == 3) {
+            /* ULP window on IEEE bits of R32Float depth. Bridges TBDR store/load noise without unorm16 wash. */
+            const char *eu = getenv("LARECOMP_SOFT_DEPTH_D34_ULP");
+            unsigned ulp = eu ? (unsigned)atoi(eu) : 64u;
+            if (ulp < 1u) ulp = 1u;
+            if (ulp > 65536u) ulp = 65536u;
+            sp(&s, "    uint _id = as_type<uint>(_zd);\n");
+            sp(&s, "    uint _iz = as_type<uint>(in.pos.z);\n");
+            sp(&s, "    uint _du = (_id > _iz) ? (_id - _iz) : (_iz - _id);\n");
+            if (key->soft_depth_cmp == 3) sp(&s, "    if (_du > %uu) discard_fragment();\n", ulp);
+            else if (key->soft_depth_cmp == 6) sp(&s, "    if (_du <= %uu) discard_fragment();\n", ulp);
+            else sp(&s, "    (void)_du;\n");
+        } else if (key->soft_depth_mode == 4) {
+            /* Gradient-aware: allow about half a pixel of depth slope + tiny abs floor (deferred Equal soft). */
+            const char *ea = getenv("LARECOMP_SOFT_DEPTH_D34_EPS");
+            const char *ek = getenv("LARECOMP_SOFT_DEPTH_D34_FW");
+            float eps_abs = ea ? (float)atof(ea) : 1e-8f;
+            float fw_k = ek ? (float)atof(ek) : 1.0f;
+            if (eps_abs < 0) eps_abs = 1e-8f;
+            if (fw_k < 0) fw_k = 1.0f;
+            sp(&s, "    float _iz = in.pos.z;\n");
+            sp(&s, "    float _dz = fabs(_zd - _iz);\n");
+            sp(&s, "    float _eps = max(%.8ff, %.8ff * fwidth(_iz));\n", eps_abs, fw_k);
+            if (key->soft_depth_cmp == 3) sp(&s, "    if (_dz > _eps) discard_fragment();\n");
+            else if (key->soft_depth_cmp == 6) sp(&s, "    if (_dz <= _eps) discard_fragment();\n");
+            else sp(&s, "    (void)_dz; (void)_eps;\n");
+        } else if (key->soft_depth_mode == 5) {
+            /* unorm24: same recipe as matid unorm16 — writers should also depth24_quant. */
+            sp(&s, "    uint _id = uint(clamp(_zd, 0.0f, 1.0f) * 16777215.0f + 0.5f);\n");
+            sp(&s, "    uint _iz = uint(clamp(in.pos.z, 0.0f, 1.0f) * 16777215.0f + 0.5f);\n");
+            if (key->soft_depth_cmp == 3) sp(&s, "    if (_id != _iz) discard_fragment();\n");
+            else if (key->soft_depth_cmp == 6) sp(&s, "    if (_id == _iz) discard_fragment();\n");
+            else sp(&s, "    (void)_id; (void)_iz;\n");
+        } else if (key->soft_depth_mode == 1) {
+            sp(&s, "    uint _id = as_type<uint>(_zd);\n");
+            sp(&s, "    uint _iz = as_type<uint>(in.pos.z);\n");
+            if (key->soft_depth_cmp == 3) sp(&s, "    if (_id != _iz) discard_fragment();\n");
+            else if (key->soft_depth_cmp == 6) sp(&s, "    if (_id == _iz) discard_fragment();\n");
+            else sp(&s, "    (void)_id; (void)_iz;\n");
+        } else {
+            sp(&s, "    uint _id = uint(floor(_zd * 65535.0f + 0.5f));\n");
+            sp(&s, "    uint _iz = uint(floor(in.pos.z * 65535.0f + 0.5f));\n");
+            if (key->soft_depth_cmp == 3) sp(&s, "    if (_id != _iz) discard_fragment();\n");
+            else if (key->soft_depth_cmp == 6) sp(&s, "    if (_id == _iz) discard_fragment();\n");
+            else sp(&s, "    (void)_id; (void)_iz;\n");
+        }
+        sp(&s, "  }\n");
+    }
+    if (any_branch && c->structured) {
+        sp(&s, "  bool exit_now = false;\n  do {\n%s  } while (false);\n", c->body.buf ? c->body.buf : "");
+    } else if (any_branch) {
         sp(&s, "  uint pc = 8u; uint ssy[16]; uint ssy_n = 0; uint pbk[16]; uint pbk_n = 0; uint pcnt[16]; uint pcnt_n = 0;\n");
         sp(&s, "  bool exit_now = false;\n");
         sp(&s, "  for (uint guard = 0; guard < 100000u; guard++) {\n  switch (pc) {\n");
@@ -3387,6 +3556,9 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
         if (key && key->flip_y) sp(&s, "  out.pos.y = -out.pos.y;\n");
         if (key && key->flip_x) sp(&s, "  out.pos.x = -out.pos.x;\n");
         if (key && key->depth_minus_one) sp(&s, "  out.pos.z = (out.pos.z + out.pos.w) * 0.5f;\n");
+        // Guest D16 stored as D32 on Metal: snap clip z to unorm16 levels so later Equal tests match fragment depth writes.
+        if (key && key->depth16_quant) sp(&s, "  out.pos.z = floor(out.pos.z * 65535.0f + 0.5f) / 65535.0f;\n");
+        else if (key && key->depth24_quant) sp(&s, "  out.pos.z = floor(out.pos.z * 16777215.0f + 0.5f) / 16777215.0f;\n");
         if (maxwell_dbg_vs && blob == maxwell_dbg_vs) sp(&s, "  if (iid < 64u && vid < 8u) { dbgout[iid * 8u + vid] = out.pos; dbgout[512u + iid * 8u + vid] = %s; }\n", (c->out_attr_mask & 2u) ? "out.v1" : "float4(0)");
         sp(&s, "  return out;\n}\n");
     } else if (stage == STAGE_FRAGMENT) {
@@ -3415,6 +3587,8 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
         if (c->omap_depth) {
             if (c->reg_used[r + 1]) sp(&s, "  o.depth = as_type<float>(r%d);\n", r + 1);
             else sp(&s, "  o.depth = in.pos.z;\n");
+            if (key && key->depth16_quant) sp(&s, "  o.depth = floor(o.depth * 65535.0f + 0.5f) / 65535.0f;\n");
+        else if (key && key->depth24_quant) sp(&s, "  o.depth = floor(o.depth * 16777215.0f + 0.5f) / 16777215.0f;\n");
         }
         sp(&s, "  return o;\n}\n");
     } else {

@@ -20,7 +20,7 @@
 #include <jni.h>
 #endif
 
-extern "C" uint64_t vk_imgui_texture_rgba(const void *rgba, int w, int h);  // nvn/vulkan/imgui_glue.cpp
+extern "C" uint64_t gfx_imgui_texture_rgba(const void *rgba, int w, int h);  // nvn/backend.h
 extern float g_screen_dp;   // ui/menu.mm: the screen's px a dp (0: not known yet)
 extern int g_screen_h_px;   // and its height in pixels
 
@@ -67,6 +67,16 @@ static Ctx *cur(bool add = false) {
     if (!add) return NULL;
     for (Ctx &x : g_ctxs) if (!x.ctx) { memset(&x, 0, sizeof x); x.ctx = c; return &x; }
     return NULL;
+}
+
+void forget_context(ImGuiContext *ctx) {
+    if (!ctx) return;
+    for (Ctx &x : g_ctxs) {
+        if (x.ctx == ctx) {
+            memset(&x, 0, sizeof x);
+            break;
+        }
+    }
 }
 
 float font_scale(void) {
@@ -180,6 +190,7 @@ static const char *next_utf8(const char *s, const char *end) {
 
 // One line with tracking (letter by letter) or without
 static float line_width(ImFont *ft, float sz, const char *s, const char *e, float tr) {
+    if (!ft) return 0;
     if (tr == 0) return ft->CalcTextSizeA(sz, FLT_MAX, 0, s, e).x;
     float w = 0;
     int n = 0;
@@ -187,6 +198,7 @@ static float line_width(ImFont *ft, float sz, const char *s, const char *e, floa
     return n ? w - tr : 0;
 }
 static void line_draw(ImDrawList *dl, ImFont *ft, float sz, ImVec2 p, ImU32 c, const char *s, const char *e, float tr) {
+    if (!dl || !ft || s >= e) return;
     if (tr == 0) { dl->AddText(ft, sz, p, c, s, e); return; }
     for (const char *ch = s; ch < e; ch = next_utf8(ch, e)) {
         const char *n = next_utf8(ch, e);
@@ -199,6 +211,7 @@ static void line_draw(ImDrawList *dl, ImFont *ft, float sz, ImVec2 p, ImU32 c, c
 template <class F>
 static ImVec2 layout(Font f, const char *s, const char *end, float wrap, float lh, float tracking, F fn) {
     ImFont *ft = font(f);
+    if (!ft || !s) return ImVec2(0, 0);
     float sz = size(f), tr = tracking * k;
     // (CSS: each line `lh` x the size tall, the font's ascent + descent centred in it - a line height under the font's
     // own, as the hero's 0.98, overlaps the boxes a little, as a browser does)
@@ -238,8 +251,9 @@ ImVec2 text_size(Font f, const char *s, float wrap, float lh, float tracking, co
 }
 
 float text(ImDrawList *dl, Font f, ImVec2 p, ImU32 c, const char *s, float wrap, float lh, float tracking, const char *end) {
-    if (!s) return 0;
+    if (!s || !dl) return 0;
     ImFont *ft = font(f);
+    if (!ft) return 0;
     float sz = size(f), tr = tracking * k;
     return layout(f, s, end, wrap, lh, tracking, [&](const char *l, const char *e, float y) {
                line_draw(dl, ft, sz, ImVec2(roundf(p.x), roundf(p.y + y)), c, l, e, tr);
@@ -257,7 +271,7 @@ static ImTextureID load_png(const char *asset, const char *dev, int *w, int *h) 
     std::vector<uint8_t> px((size_t)rgba->w * rgba->h * 4);
     for (int y = 0; y < rgba->h; y++)
         memcpy(px.data() + (size_t)y * rgba->w * 4, (const uint8_t *)rgba->pixels + (size_t)y * rgba->pitch, (size_t)rgba->w * 4);
-    ImTextureID t = (ImTextureID)vk_imgui_texture_rgba(px.data(), rgba->w, rgba->h);
+    ImTextureID t = (ImTextureID)gfx_imgui_texture_rgba(px.data(), rgba->w, rgba->h);
     if (w) *w = rgba->w;
     if (h) *h = rgba->h;
     SDL_DestroySurface(rgba);

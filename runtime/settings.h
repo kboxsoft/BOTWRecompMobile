@@ -50,16 +50,21 @@ typedef struct {
     int pad_gyro_axes_rev; // 2: post-Nintendo-Android normalization (untagged non-zero swaps from 0.4.12 migrate to 0)
     bool lsfg; int lsfg_mult, lsfg_flow;  // frame generation (vulkan/lsfg): on, frames per game frame 2..4, motion resolution % (0: the game's)
     bool motion_flat;     // the phone's sensors as the Switch's screen in handheld mode, not a flat controller (hle/motion.c)
-#ifdef __ANDROID__
+    // Frame pacing and controllers: the same on every target with a display and a gamepad.
+    bool event_fps_unlock;  // in-game cutscenes and talks at the chosen frame rate, not 30 (hle/framepace.c)
+    int fps_mode;         // 0: the game's own choice (30 / 60, the frame pacer), 1: 30 fps, 2: 60 fps, 3: 20 fps, 4: 45 fps
+                          // (what runs: fps_mode_now - 30 while the device is too hot, thermal_cap)
+    bool thermal_cap;     // 60 (or 40 / 45) fps drop to 30 while the platform reports overheating (hle/framepace.c)
+    float stick_deadzone;  // a controller's sticks: a round dead zone (share of the travel, 0-0.4), rescaled past it
+                           // (hle/input.c): worn sticks that drift. 0: the game's own only
+    int vibration;         // a controller's rumble from the game's vibration (hle/input.c), % (0: off; 100 by default)
+    bool vibration_phone;  // the phone's own motor where no controller has one (hle/input.c; off by default)
+#if PLAT_TOUCH
     bool touch_controls;  // on-screen controls while no controller is connected (ui/touch_controls.mm)
     int overlay_style;    // Show FPS's overlay (ui/perf_overlay.mm): 0 full, 1 compact (one line)
     int overlay_scale, overlay_opacity;  // its size and opacity, % (40..150, 20..100)
     int overlay_items;    // OVERLAY_* bits: what it shows (all by default)
     float overlay_pos[2]; // its top left, a share of the screen, dragged there with a finger (negative: the corner)
-    bool event_fps_unlock;  // in-game cutscenes and talks at the chosen frame rate, not 30 (hle/framepace.c)
-    int fps_mode;         // 0: the game's own choice (30 / 60, the frame pacer), 1: 30 fps, 2: 60 fps, 3: 20 fps, 4: 45 fps
-                          // (what runs: fps_mode_now - 30 while the phone overheats, thermal_cap)
-    bool thermal_cap;     // Android: 60 (or 40 / 45) fps drop to 30 while Android says the phone is too hot (hle/framepace.c)
     bool shader_int32;    // shader address math in 32-bit words even where the driver offers 64-bit (vulkan/exec.c)
     bool native_code;     // Android: the game's own code on the CPU, no build of it (runtime/native.c); off by default
     bool pipe_prewarm;    // Android: recorded graphics pipelines built while a save loads (vulkan/exec.c; experimental, off by default)
@@ -113,10 +118,6 @@ typedef struct {
     // and touch_cam_aim of both while aiming (the bow, a throw, the scope)
     bool touch_cam_direct;
     float touch_cam_sens, touch_cam_sens_y, touch_cam_aim;
-    float stick_deadzone;  // a controller's sticks: a round dead zone (share of the travel, 0-0.4), rescaled past it
-                           // (hle/input.c): worn sticks that drift. 0: the game's own only
-    int vibration;         // a controller's rumble from the game's vibration (hle/input.c), % (0: off; 100 by default)
-    bool vibration_phone;  // the phone's own motor where no controller has one (hle/input.c; off by default)
 #endif
     int language;        // LANG_AUTO or an index into g_language_codes: the game's text language
     bool aspect_asked;   // the start screen's one-time "authentic 16:9 or unlocked?" question was answered

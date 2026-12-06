@@ -4,11 +4,7 @@
 
 #include "rt.h"
 
-#ifdef __ANDROID__
-#define STACK_BASE (GUEST_LO + 0x0200000000ull)  // (rt.h: the window moves on Android)
-#else
-#define STACK_BASE 0x7200000000ull
-#endif
+#define STACK_BASE GUEST_STACK_BASE  // (rt.h: 0x2000_0000 on the desktop/Android, 0xE800_0000 packed on iOS)
 #define STACK_SIZE 0x0040000000ull
 
 typedef enum { KOBJ_THREAD = 1, KOBJ_EVENT, KOBJ_SESSION, KOBJ_SHMEM, KOBJ_TMEM } KType;
@@ -48,12 +44,14 @@ struct KThread {
     volatile uint64_t svc_since, svc_args[4], svc_lr;
 #ifdef __ANDROID__
     void *dcache;          // dispatch.c: this thread's guest -> host function cache (TLS is slow in a dlopened library)
+#endif
+#if BOTW_CORE_TURNS
     bool core0_held;       // kernel.c: this thread has its core's turn (core lock_core: the others of that core wait)
     bool core0_evicted;    // atomic request to reconcile core ownership at the next guest safe point
     int lock_core;         // (core0_held) whose turn it holds: 0, or 1-3 with LARECOMP_CORE_LOCKS
     KThread *core0_next;   // a core's runnable queue (c0_m)
     int hle_depth;         // kernel.c kernel_hle_enter: host functions the game has called and not returned from
-    bool turn_owed;        // ... and a wait ended inside one: its core's turn is taken back on the way out
+    bool turn_owed;        // ... and a wait ended inside it: its core's turn is taken back on the way out
 #endif
 };
 

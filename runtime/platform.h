@@ -1,9 +1,92 @@
-// Host OS interface for the Android runtime (runtime/platform/android.c).
+// Host OS interface for the runtime (runtime/platform/<platform>.c).
 // Compatibility headers below also support isolated development harnesses on the host.
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+// ------------------------------------------------------------------ platform / feature matrix
+// docs/APPLE-PORT-PLAN.md section 3.1. Feature macros replace broad `#ifdef __ANDROID__` checks: the mobile touch
+// layer, the recompiled/native exec split and the render backend are separate axes, and each Apple target gets what
+// it supports. Every macro may be overridden on the compiler's command line (e.g. -DLARECOMP_DYN_BASE=1).
+#if defined(__ANDROID__)
+#define BOTW_BACKEND_VULKAN 1
+#define BOTW_BACKEND_METAL 0
+#ifndef LARECOMP_DYN_BASE
+#define LARECOMP_DYN_BASE 1     // the app process chooses the guest window at startup (android/common/guest_window.c)
+#endif
+#define PLAT_IOS 0
+#define PLAT_TOUCH 1
+#define BOTW_NATIVE_EXEC 1      // runtime/native.c + native_gate.S (Android only)
+#define BOTW_ON_DEVICE_BUILD 1  // gamebuild.c: build game code on the device
+#define BOTW_BC_TRANSCODE 1     // BCn -> ASTC/RGBA decode where the GPU lacks BC formats
+#define BOTW_CORE_TURNS 1       // Switch-style core ownership (kernel.c): core 0 turns on by default
+#define BOTW_VOICE_CHAT 1
+#ifndef BOTW_LSFG
+#define BOTW_LSFG 1             // GPL-3.0-or-later frame generation (vulkan/lsfg): Android only, build-time switch
+#endif
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+#define BOTW_BACKEND_VULKAN 0
+#define BOTW_BACKEND_METAL 1
+#ifndef LARECOMP_DYN_BASE
+#define LARECOMP_DYN_BASE 1     // iOS: 5.25 GB compact window placed at startup (docs section 5.1)
+#endif
+#define PLAT_IOS 1
+#define PLAT_TOUCH 1
+#define BOTW_NATIVE_EXEC 0
+#define BOTW_ON_DEVICE_BUILD 0  // the game code is AOT-built on a Mac and signed into the app
+#define BOTW_BC_TRANSCODE 1     // runtime choice: native BC on Apple9+ 8 GB, BC->ASTC on 6 GB A15/A16
+#define BOTW_CORE_TURNS 1
+#define BOTW_VOICE_CHAT 0
+#define BOTW_LSFG 0
+#elif defined(__APPLE__)
+#define BOTW_BACKEND_VULKAN 0
+#define BOTW_BACKEND_METAL 1
+#ifndef LARECOMP_DYN_BASE
+#define LARECOMP_DYN_BASE 0     // desktop keeps the fixed 0x70_0000_0000 window; DYN_BASE=1 for testing
+#endif
+#define PLAT_IOS 0
+#define PLAT_TOUCH 0
+#define BOTW_NATIVE_EXEC 0
+#ifndef BOTW_ON_DEVICE_BUILD
+#define BOTW_ON_DEVICE_BUILD 1  // optional on macOS: build botwgame.dylib locally from the player's files
+#endif
+#define BOTW_BC_TRANSCODE 0     // Apple Silicon Metal has native BC1-BC7
+#define BOTW_CORE_TURNS 1
+#define BOTW_VOICE_CHAT 0
+#define BOTW_LSFG 0
+#else
+// (the Windows / Linux desktop harnesses: Vulkan or no backend, no touch, no on-device build)
+#define BOTW_BACKEND_VULKAN 1
+#define BOTW_BACKEND_METAL 0
+#ifndef LARECOMP_DYN_BASE
+#define LARECOMP_DYN_BASE 0
+#endif
+#define PLAT_IOS 0
+#define PLAT_TOUCH 0
+#define BOTW_NATIVE_EXEC 0
+#define BOTW_ON_DEVICE_BUILD 1
+#define BOTW_BC_TRANSCODE 0
+#define BOTW_CORE_TURNS 1
+#define BOTW_VOICE_CHAT 0
+#define BOTW_LSFG 0
+#endif
+
+// Host thread stack for guest threads: recompiled guest recursion runs on it. BOTW's ~45 threads x 256 MB is 11.5 GB
+// of address space - fatal on iOS. Android keeps its tuning; Apple gets what its address space allows.
+#if defined(__ANDROID__)
+#define BOTW_HOST_THREAD_STACK (256ull << 20)
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+#define BOTW_HOST_THREAD_STACK (6ull << 20)
+#elif defined(__APPLE__)
+#define BOTW_HOST_THREAD_STACK (24ull << 20)
+#else
+#define BOTW_HOST_THREAD_STACK (256ull << 20)
+#endif
 
 #ifdef _WIN32
 #include "platform/win_compat.h"
@@ -51,6 +134,7 @@ void plat_terminate(void);  // end the process now, skipping DLL teardown (exit 
 
 // Child processes (game code generator, game-file extraction). stdout + stderr go to log_path (NULL = /dev/null).
 typedef intptr_t PlatProc;  // 0 = failed to start
+#define PLAT_PROC_SIGNALED 256  // + N: ended by signal N instead of exiting
 PlatProc plat_spawn(const char *const argv[], const char *log_path, bool append_log);
 int plat_proc_wait(PlatProc p, bool block);  // exit code (128+n: stopped by signal n), or -1 while still running (block = false)
 void plat_proc_kill(PlatProc p);             // end it and what it started (then it's gone: no wait)
@@ -61,6 +145,40 @@ bool plat_remove_tree(const char *dir);      // rm -rf
 #else
 #define PLAT_EXE_SUFFIX ""
 #define PLAT_VENV_PYTHON "venv/bin/python"
+#endif
+
+// ---- Darwin host layer (runtime/platform/macos.c + darwin_common.h, ported from LASRecomp v0.6.2, MIT)
+#if defined(__APPLE__)
+// Claim `size` bytes for the guest wherever the process has room below 2^39 (iOS, LARECOMP_DYN_BASE): the start
+// address, or 0 when nowhere fits (the log says where the process's room is).
+uint64_t plat_place_guest(uint64_t size);
+int plat_thread_realtime_check(uint64_t period_ns);  // after a late wait: 0 the policy holds, 1 set again, -1 unknown
+int plat_cpu_count(void);                             // logical cores this process may run on; 0 if unknown
+void plat_thread_guest(int prio);                     // a guest thread's host QoS from its Switch priority
+uint64_t plat_thread_cpu_ns(void);                    // the calling thread's CPU time (diagnostics)
+uint64_t plat_mem_used_bytes(void);                   // this process's phys_footprint (diagnostics)
+bool plat_module_name(uint64_t pc, char *out, size_t n);  // the file (exe / dylib) holding pc
+const char *plat_cloud_synced(const char *dir);      // always NULL on macOS (docs section 6)
+typedef struct {
+    char os[128];          // "macOS 15.4 (arm64)"
+    char cpu[128];         // "Apple M3 Max"
+    char cores_detail[48]; // optional, after the core count: "12P + 4E"
+    int cores, threads;    // physical cores, hardware threads
+    uint64_t ram;          // bytes
+    const char *package;   // ".app", NULL: run from a folder / terminal
+} PlatSysInfo;
+void plat_system_info(PlatSysInfo *si);
+#endif
+
+#if PLAT_IOS
+// ---- iOS host layer (runtime/platform/ios.c + ios_*.m)
+const char *plat_ios_documents(void);     // the app's Documents folder (Files > On My iPhone > BOTW Recomp)
+const char *plat_ios_bundle_dir(void);    // the .app folder (shipped resources)
+int plat_ios_memory_entitled(void);       // 1 / 0: the signature has / lacks increased-memory-limit; -1 unreadable
+bool plat_ios_bookmark_make(const char *path, char *out, size_t n);   // folder -> base64 bookmark
+int plat_ios_bookmark_resolve(const char *b64, char *path, size_t n); // 1 resolved, 0 gone, -1 stale
+bool plat_ios_cloud_offloaded(const char *dir);  // an iCloud file under dir isn't on the device
+bool plat_ios_folder_place(const char *path, char *root, size_t rn, char *rest, size_t restn);
 #endif
 
 // ---- diagnostics

@@ -93,6 +93,8 @@ struct SizeOverride {
 // Adds the Karla faces to the atlas of the current ImGui context (before it is built), baked for px_per_dp. False: the
 // fonts are missing (the menus then use the context's default font).
 bool add_fonts(ImFontAtlas *atlas, float px_per_dp);
+// Drop faces/textures tied to a destroyed ImGui context (call before DestroyContext).
+void forget_context(ImGuiContext *ctx);
 ImFont *font(Font f);
 float size(Font f);  // in pixels at ui::k
 // The pixels a logical unit is for a target `target_h` pixels tall (the screen's density times the swapchain's share of

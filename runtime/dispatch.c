@@ -88,7 +88,7 @@ static void null_call(Cpu *c) {
     c->x[0] = 0;
 }
 
-#ifdef __ANDROID__
+#if BOTW_CORE_TURNS
 // With LARECOMP_CORE_LOCKS past core 0: an HLE call from the lifted game, counted as a host function (kernel.c
 // kernel_hle_enter), so a wait inside it takes the core's turn back only on the way out, with no host lock held.
 bool kernel_turns_past_core0(void);
@@ -127,7 +127,7 @@ uint64_t guest_sym(const char *name) {
     return a;
 }
 
-#ifdef __ANDROID__
+#if LARECOMP_DYN_BASE
 static uint64_t hle_next;  // (HLE_HEAP moves with the window: the first hle_alloc sets it)
 #else
 static uint64_t hle_next = HLE_HEAP;
@@ -137,7 +137,7 @@ RT_ON_RESET(hle_heap_reset) { hle_next = HLE_HEAP; }  // (guest memory, wiped by
 void *hle_alloc(uint64_t size) {
     static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&m);
-#ifdef __ANDROID__
+#if LARECOMP_DYN_BASE
     if (!hle_next) hle_next = HLE_HEAP;
 #endif
     uint64_t a = hle_next;
@@ -157,7 +157,7 @@ void dispatch_init(void) {  // (after gamelib_load)
     int nt = 2;
     for (uint32_t e = 0; e < g->nextra && e < GAMELIB_EXTRA_MAX; e++)
         if (*g->extra[e].count) src[nt] = g->extra[e].addrs, fns[nt] = g->extra[e].fns, cnt[nt++] = *g->extra[e].count;
-#ifdef __ANDROID__
+#if LARECOMP_DYN_BASE
     // The library lists the desktop window's addresses (gen.py --dyn-base): moved to where the window is (rt.h).
     static uint64_t *moved[2 + GAMELIB_EXTRA_MAX];
     for (int t = 0; t < nt; t++) {
@@ -217,7 +217,7 @@ static GuestFn dispatch_slow(Cpu *c) {
         rt_unwind_point();  // (HLE calls aren't cached below, so every one passes here: a reboot's safe point)
         int i = (int)((pc - HLE_BASE) / 16);
         if (i < hle_count) {
-#ifdef __ANDROID__
+#if BOTW_CORE_TURNS
             if (kernel_turns_past_core0()) return hle_counted;
 #endif
             if (hle_slots[i].fn) return hle_slots[i].fn;

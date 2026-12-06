@@ -38,7 +38,7 @@ enum { TEXTYPE_1D, TEXTYPE_2D, TEXTYPE_3D, TEXTYPE_CUBE, TEXTYPE_2D_ARRAY, TEXTY
        TEXTYPE_BUFFER, TEXTYPE_2D_MS };
 
 typedef struct {
-    uint8_t attr_kind[32];  // vertex inputs: 0 float, 1 signed int, 2 unsigned int
+    uint8_t attr_kind[32];  // vertex inputs: 0 float, 1 signed int, 2 unsigned int, 3 signed i2f, 4 unsigned i2f
     uint8_t rt_kind[8];     // fragment outputs: 0 float, 1 signed int, 2 unsigned int; 5 / 6 uint 16 / 8-bit, 7 / 8 sint
                             // 16 / 8-bit: the register's low bits (Mali only: vulkan/exec.c rt_kind_key)
     bool depth_minus_one;   // NVN depth mode [-1,1]: remap clip z
@@ -50,7 +50,16 @@ typedef struct {
     uint32_t vs_out_mask;   // fragment: varyings the vertex shader provides
     uint8_t glsl;           // emit Vulkan GLSL (see the contract above) instead of MSL
     bool gmem_linear_lookup;  // Qualcomm compute: cached linear GMap lookup avoids its compiler's binary-search failure
-    uint8_t pad_[6];
+    bool depth16_quant;       // Metal: guest D16 (0x32) stored as Depth32Float; quantize clip/frag depth to unorm16 levels
+                              // so Equal/NotEqual material-ID routing still matches (Apple TBDR D16 tile artifacts).
+    uint8_t soft_depth_cmp;   // Metal FS: 0 off; 3 Equal / 6 NotEqual via texture2d soft_d [[texture(SOFT_DEPTH_TEX_INDEX)]] + discard
+                              // (bypass Apple TBDR hardware Equal on material-ID depth).
+    uint8_t soft_depth_mode;  // 0=u16 matid, 1=bitexact, 2=rel, 3=ULP, 4=fwidth-halfpx (scene D32)
+    uint8_t depth24_quant;   // nonzero: snap depth to 24-bit levels (scene 0x34 Equal on TBDR)
+    // Metal sticky-RT: guest color slot i writes [[color(color_remap[i])]]. Identity = 0,1,2,...;
+    // 0xFF = that guest slot unused. When non-identity, encoder keeps a wider/reordered attachment set.
+    uint8_t color_remap[8];
+    uint8_t pad_[2];
     uint64_t soft_linear;        // bitmask of texture slots i needing software linear filtering (format lacks HW linear filter)
     uint64_t soft_linear_mip;    // subset of soft_linear using mipmapped min_filter (select LOD when >= 2)
     uint64_t soft_linear_rep_u;  // subset of soft_linear using REPEAT wrap on U (wrap[0] == 1; else CLAMP_TO_EDGE)
@@ -85,6 +94,8 @@ typedef struct {
     bool uses_tint;        // fragment: reads the per-draw tint (buffer 19, float4[2]) applied to color target 0
     bool uses_rscale;       // reads the resolution-scale table (fragment/compute buffer 18): float4 [0] = render
                             // target scale, [1 + i] = allocation scale of texture i
+    int8_t vs_rscale_slot;  // vertex: the cbuf slot picked for that table (no fixed free slot: vertex streams take
+                            // 18 + stream 0..11, and binding stream 0 used to overwrite the table at 18)
     uint32_t local_mem;     // bytes of local memory
     uint32_t num_insts;
     char error[256];        // set when translation fails
@@ -92,6 +103,13 @@ typedef struct {
 
 // Global memory (LDG/STG) is addressed through one buffer that wraps the guest heap.
 #define GMEM_BUFFER_INDEX 17
+#define SOFT_DEPTH_TEX_INDEX 30  /* Metal soft Equal/NotEqual depth sample */
+// (MSL) Metal's sampler slots a stage. A shader with more textures takes its samplers as an array of all 16 slots and
+// the slot of each texture from a table of uints at SMAP_BUFFER_INDEX ([i] = texture i's slot; fragment/compute -
+// vertex shaders with more than 16 are refused). The renderer's sampler_slots dedups by sampler state.
+// (22 is also the GLSL GMISS binding below, but the two dialects never emit both: GMISS is Vulkan-only.)
+#define MSL_MAX_SAMPLERS 16
+#define SMAP_BUFFER_INDEX 22
 // (GLSL compute, Vulkan) the fast copy of a dispatch's storage buffers: its address table and its data
 #define GMAP_BUFFER_INDEX 20
 #define GFAST_BUFFER_INDEX 21
@@ -144,7 +162,7 @@ extern bool maxwell_fast_minmax;
 extern const uint8_t *maxwell_dbg_code;
 extern uint32_t maxwell_dbg_pc;
 extern int maxwell_dbg_reg;
-// Debug: the vertex shader at maxwell_dbg_vs writes each vertex's position to buffer 18 (slot iid*8+vid).
+// Debug: the vertex shader at maxwell_dbg_vs writes each vertex's position to buffer 29 (slot iid*8+vid).
 extern const uint8_t *maxwell_dbg_vs;
 #define DBG_VS_BUFFER_INDEX 29
 

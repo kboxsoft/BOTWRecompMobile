@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "../hle.h"
+#include "guest_arena.h"
 
 uint64_t loader_find_symbol(const char *name);
 void guest_call(Cpu *c, uint64_t addr);
@@ -40,21 +41,25 @@ static void fail_once(const char *what, uint64_t lr, uint64_t size) {
 
 // Unit heaps are fixed pools (e.g. 256 x 0x50-byte objects per loaded area: bushsanity's extra actors ran out at
 // ~450 actors around Link). Every unit heap gets UNIT_SCALE times the units in a buffer of ours (the game's own
-// buffer stays unused); freed again in DestroyUnitHeap. LARECOMP_UNIT_HEAP_SCALE overrides (1 = the game's sizes).
-typedef struct { uint64_t head; void *mem; } UnitBuf;
+// buffer stays unused; the arena's buffers are reused after a reboot). LARECOMP_UNIT_HEAP_SCALE overrides (1 = the
+// game's sizes).
+typedef struct { uint64_t head; void *mem; bool guest; } UnitBuf;  // guest: from the window arena (not freed)
 static UnitBuf g_unit[256];
 static pthread_mutex_t g_unit_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// Reboot: our unit-heap buffers (host memory, not in the guest window) go with the game that made them.
+// Reboot: drop the unit-heap records (window buffers are zeroed with the rest of the guest; host ones are freed).
 RT_ON_RESET(heaps_reset) {
     for (int i = 0; i < 256; i++)
         if (g_unit[i].mem) {
+            if (!g_unit[i].guest) {
 #ifdef _WIN32
-            _aligned_free(g_unit[i].mem);
+                _aligned_free(g_unit[i].mem);
 #else
-            free(g_unit[i].mem);
+                free(g_unit[i].mem);
 #endif
+            }
             g_unit[i].mem = NULL;
+            g_unit[i].guest = false;
         }
 }
 
@@ -71,17 +76,11 @@ HLE_FUNC("_ZN2nn4lmem14CreateUnitHeapEPvmmiiPNS0_6detail8HeapHeadE", heap_create
     void *mem = NULL;
     if (k > 1 && unit) {
         uint64_t big = size * (uint64_t)k;
-#ifdef _WIN32
-        mem = _aligned_malloc(big, 0x1000);
+        mem = hle_guest_arena_alloc(big, 0x1000);
         if (mem) {
-#else
-        if (posix_memalign(&mem, 0x1000, big) == 0) {
-#endif
             memset(mem, 0, big);
             c->x[0] = (uint64_t)(uintptr_t)mem;
             c->x[1] = big;
-        } else {
-            mem = NULL;
         }
     }
     uint64_t head = c->x[5];
@@ -89,7 +88,7 @@ HLE_FUNC("_ZN2nn4lmem14CreateUnitHeapEPvmmiiPNS0_6detail8HeapHeadE", heap_create
     if (mem) {
         pthread_mutex_lock(&g_unit_lock);
         for (int i = 0; i < 256; i++)
-            if (!g_unit[i].mem) { g_unit[i].head = c->x[0] ? c->x[0] : head; g_unit[i].mem = mem; break; }
+            if (!g_unit[i].mem) { g_unit[i].head = c->x[0] ? c->x[0] : head; g_unit[i].mem = mem; g_unit[i].guest = true; break; }
         pthread_mutex_unlock(&g_unit_lock);
     }
     if (ENV("LARECOMP_LOG_HEAPS"))
@@ -104,12 +103,15 @@ HLE_FUNC("_ZN2nn4lmem15DestroyUnitHeapEPNS0_6detail8HeapHeadE", heap_destroy_uni
     pthread_mutex_lock(&g_unit_lock);
     for (int i = 0; i < 256; i++)
         if (g_unit[i].mem && g_unit[i].head == head) {
+            if (!g_unit[i].guest) {
 #ifdef _WIN32
-            _aligned_free(g_unit[i].mem);
+                _aligned_free(g_unit[i].mem);
 #else
-            free(g_unit[i].mem);
+                free(g_unit[i].mem);
 #endif
+            }
             g_unit[i].mem = NULL;
+            g_unit[i].guest = false;
             break;
         }
     pthread_mutex_unlock(&g_unit_lock);

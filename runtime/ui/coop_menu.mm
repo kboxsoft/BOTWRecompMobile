@@ -32,7 +32,7 @@
 #include "osk.h"
 #include "ui_theme.h"
 
-#if defined(__ANDROID__) || defined(__linux__)
+#if defined(__ANDROID__) || defined(__linux__) || defined(__APPLE__)
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>

@@ -239,6 +239,14 @@ static void lm_logger(Service *s, IpcReq *req, IpcResp *resp) {
     LOG("[lm] cmd %u, in_buf b=%p addr=%llx size=%llu (nx=%d, na=%d)\n",
         req->cmd, (void*)b, (unsigned long long)(b ? b->addr : 0), (unsigned long long)(b ? b->size : 0), req->nx, req->na);
     if (!b || !b->size) return;
+    // v1.0.0's lm descriptor carries a 32-bit/non-guest address (0x46da090); dereferencing it crashed the host.
+    // Logs are optional: ignore a buffer that is not inside the guest window.
+    if (b->addr < GUEST_LO || b->addr > GUEST_HI || b->size > GUEST_HI - b->addr) {
+        static int once;
+        if (!once++) LOG("[lm] log buffer %#llx size %llu outside the guest window: ignored\n",
+                         (unsigned long long)b->addr, (unsigned long long)b->size);
+        return;
+    }
     // Log packets are TLV chunks after a 0x18-byte header; print the string chunks.
     const uint8_t *p = (const uint8_t *)(uintptr_t)b->addr, *end = p + b->size;
     p += 0x18;

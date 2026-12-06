@@ -37,3 +37,9 @@ its `runtime/coop.c`, the game addresses and structures found by its analysis, a
 
 **From Swap2-Native's Banana Native** (MIT): the write-fault run in `runtime/platform/android.c` (`wt_frun`) follows its
 `fault_run` (6624426f).
+
+**From [LASRecomp](https://github.com/peiikai/LASRecomp) v0.6.2** (MIT, Copyright (c) 2026 Peiikai): the Apple platform
+layer (`runtime/platform/darwin_common.h`, `runtime/platform/macos.c`, `runtime/platform/ios.c`, `ios_glue.m`,
+`ios_bookmark.m`, `ios_picker.m`, `ios_prompt.m`, `ios_sdl.h`, `posix_log.h`, and the Metal backend under
+`runtime/nvn/metal/` with its build/bundle scripts) is ported and adapted from its macOS/iOS host layers. BOTWRecompMobile changes are noted in each file's header (null-page fault handling for BOTW, per-thread signal
+stack reclamation, BOTW data folder/log names).
