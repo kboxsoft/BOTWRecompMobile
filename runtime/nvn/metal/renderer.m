@@ -2000,10 +2000,19 @@ static uint8_t *ring_ptr;
 static uint64_t ring_off;
 #define RING_SIZE (64u << 20)
 
+// Per-submission deduplicated UBO snapshot cache into ring (Vulkan exec.c guest_copy parity):
+// safely snapshots mutable guest UBOs at encode time (immune to CPU/GPU races on g_guest_buffer)
+// while avoiding repeated memcpy + ring bloat when many draws share the same UBO range.
+#define GCOPY_TAB 1024
+static struct { uint64_t gen, addr, copy_sz, alloc_sz, off; } gcopy_tab[GCOPY_TAB];
+static uint64_t gcopy_gen = 1;
+static inline void gcopy_invalidate_all(void) { gcopy_gen++; }
+
 static inline uint64_t ring_alloc_raw(uint64_t size) {
     if (!ring) {
         ring = [dev newBufferWithLength:RING_SIZE options:MTLResourceStorageModeShared];
         ring_ptr = (uint8_t *)ring.contents;
+        gcopy_invalidate_all();
     }
     uint64_t aligned = (ring_off + 255) & ~255ull;
     if (aligned + size > RING_SIZE) {
@@ -2011,6 +2020,7 @@ static inline uint64_t ring_alloc_raw(uint64_t size) {
         ring = [dev newBufferWithLength:(size > RING_SIZE ? size : RING_SIZE) options:MTLResourceStorageModeShared];
         ring_ptr = (uint8_t *)ring.contents;
         aligned = 0;
+        gcopy_invalidate_all();
     }
     ring_off = aligned + size;
     return aligned;
@@ -2023,7 +2033,25 @@ static uint64_t ring_alloc(const void *data, uint64_t size) {
     return aligned;
 }
 
-static void ring_reset(void) { ring_off = 0; }
+static void ring_reset(void) { ring_off = 0; gcopy_invalidate_all(); }
+
+static inline uint64_t ubo_ring_snap(uint64_t addr, uint64_t ncopy, uint64_t alloc_sz) {
+    uint64_t h = (addr * 0x9E3779B97F4A7C15ull) ^ (ncopy * 0xC2B2AE3D27D4EB4Full) ^ (alloc_sz * 0x94D049BB133111EBull);
+    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (GCOPY_TAB - 1);
+    if (gcopy_tab[slot].gen == gcopy_gen && gcopy_tab[slot].addr == addr &&
+        gcopy_tab[slot].copy_sz == ncopy && gcopy_tab[slot].alloc_sz == alloc_sz)
+        return gcopy_tab[slot].off;
+    uint64_t off = ring_alloc_raw(alloc_sz);
+    uint8_t *dst = ring_ptr + off;
+    memcpy(dst, (void *)(uintptr_t)addr, ncopy);
+    if (alloc_sz > ncopy) memset(dst + ncopy, 0, alloc_sz - ncopy);
+    gcopy_tab[slot].gen = gcopy_gen;
+    gcopy_tab[slot].addr = addr;
+    gcopy_tab[slot].copy_sz = ncopy;
+    gcopy_tab[slot].alloc_sz = alloc_sz;
+    gcopy_tab[slot].off = off;
+    return off;
+}
 
 // Bind guest memory [addr, addr+size) as a buffer: zero-copy inside the heap, copied otherwise.
 static void bind_guest(id<MTLRenderCommandEncoder> e, bool vertex_stage, uint64_t addr, uint64_t size, int index) {
@@ -3030,8 +3058,12 @@ static bool scene_out_patch_buf(float *buf, uint64_t nw) {
 }
 
 static void bind_cbufs(int stage, ShaderInfo *si) {
-    static int no_direct = -1;
-    if (no_direct < 0) no_direct = getenv("LARECOMP_NO_UBO_DIRECT") != NULL;
+    // Mutable guest UBOs are snapshotted into ring (deduplicated per submission via ubo_ring_snap)
+    // so CPU writes on subsequent frames cannot race with in-flight GPU reads (Vulkan exec.c parity).
+    // Compiler constants (k==1) live in immutable shader memory and stay zero-copy on g_guest_buffer.
+    // LARECOMP_UBO_DIRECT=1 opts back into live g_guest_buffer UBO binding for experiments.
+    static int ubo_direct = -1;
+    if (ubo_direct < 0) ubo_direct = getenv("LARECOMP_UBO_DIRECT") && atoi(getenv("LARECOMP_UBO_DIRECT"));
     static id<MTLBuffer> zero_buf;
     for (int k = 0; k < 18; k++) {
         if (!(si->cbuf_mask & (1u << k))) continue;
@@ -3056,7 +3088,7 @@ static void bind_cbufs(int stage, ShaderInfo *si) {
             uint64_t caddr = ss->code_addr + ss->const_offset;
             uint64_t size = ss->const_size ? ss->const_size : 16;
             if (size < si->cbuf_size[1]) size = si->cbuf_size[1];
-            if (!no_direct && caddr >= HEAP_BASE && caddr + size <= HEAP_BASE + HEAP_MAX && (caddr & 3) == 0) {
+            if (caddr >= HEAP_BASE && caddr + size <= HEAP_BASE + HEAP_MAX && (caddr & 3) == 0) {
                 enc_set_buf(enc, stage, g_guest_buffer, caddr - HEAP_BASE, 1);
             } else {
                 uint64_t off = ring_alloc((void *)(uintptr_t)caddr, size);
@@ -3078,8 +3110,7 @@ static void bind_cbufs(int stage, ShaderInfo *si) {
         if (copy_sz > r.size && r.size) copy_sz = r.size;
         if (copy_sz < 16) copy_sz = 16;
         uint64_t alloc_sz = (is_dyn && copy_sz < 0x4000) ? 0x4000 : copy_sz;
-        // Zero-copy direct bind via g_guest_buffer when unpatched, aligned, in-heap, and not written by UpdateUniformBuffer.
-        bool can_direct = !no_direct && up_fix.sx <= 0 && !scene_out_cbuf_patch &&
+        bool can_direct = ubo_direct && up_fix.sx <= 0 && !scene_out_cbuf_patch &&
                           (!is_dyn || (r.size >= 0x4000 && copy_sz >= 0x4000)) &&
                           r.addr >= HEAP_BASE && r.addr + alloc_sz <= HEAP_BASE + HEAP_MAX &&
                           (r.addr & 15) == 0 && !ubo_range_inlined(r.addr, copy_sz);
@@ -3088,6 +3119,11 @@ static void bind_cbufs(int stage, ShaderInfo *si) {
             continue;
         }
         uint64_t ncopy = copy_sz <= r.size || !r.size ? copy_sz : r.size;
+        if (up_fix.sx <= 0 && !scene_out_cbuf_patch) {
+            uint64_t off = ubo_ring_snap(r.addr, ncopy, alloc_sz);
+            enc_set_buf(enc, stage, ring, off, k);
+            continue;
+        }
         uint64_t off = ring_alloc_raw(alloc_sz);
         uint8_t *dst = ring_ptr + off;
         memcpy(dst, (void *)(uintptr_t)r.addr, ncopy);
@@ -3632,11 +3668,13 @@ static void draw(CmdRec *r, bool indexed) {
     vkey.depth_minus_one = nvn_depth_mode() == 0;
     for (int i = 0; i < 8; i++) fkey.color_remap[i] = g_rt_remap[i];
     for (int i = 0; i < st.nattrib; i++) vkey.attr_kind[i] = (uint8_t)attr_kind(st.attrib[i] & 0xFF);
-    // Guest output i writes metal slot remap[i]: rt_kind[i] must match that metal attachment's format.
+    // Guest output i writes metal slot remap[i]: rt_kind[i] must match that metal attachment's effective format.
     for (int i = 0; i < 8; i++) {
         uint8_t m = g_rt_remap[i];
-        if (m < 8 && m < (uint8_t)st.rt.ncolor && st.rt.color[m])
-            fkey.rt_kind[i] = (uint8_t)rt_kind(st.rt.color[m]->format);
+        if (m < 8 && m < (uint8_t)st.rt.ncolor && st.rt.color[m]) {
+            uint32_t cf = (st.rt.has_cview[m] && (st.rt.cview[m].setmask & 4)) ? st.rt.cview[m].format : st.rt.color[m]->format;
+            fkey.rt_kind[i] = (uint8_t)rt_kind(cf);
+        }
     }
     {   // Guest D16 as Metal D32: quantize clip/frag depth to unorm16 so Equal material IDs still match.
         bool q = st.rt.depth && st.rt.depth->format == 0x32 && !renderer_depth16_is_native(st.rt.depth);
@@ -4063,7 +4101,8 @@ static void draw(CmdRec *r, bool indexed) {
         ca.writeMask |= (m & 1 ? MTLColorWriteMaskRed : 0) | (m & 2 ? MTLColorWriteMaskGreen : 0) |
                         (m & 4 ? MTLColorWriteMaskBlue : 0) | (m & 8 ? MTLColorWriteMaskAlpha : 0);
         bool blend_on = (st.color_state[0] >> gi) & 1;
-        if (blend_on && !rt_kind(st.rt.color[mi]->format)) {
+        uint32_t cf = (st.rt.has_cview[mi] && (st.rt.cview[mi].setmask & 4)) ? st.rt.cview[mi].format : st.rt.color[mi]->format;
+        if (blend_on && !rt_kind(cf)) {
             uint8_t *b = st.blend[gi < 8 ? gi : 0];
             ca.blendingEnabled = YES;
             ca.sourceRGBBlendFactor = blend_factor(b[1]);
@@ -5555,6 +5594,7 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         case CMD_DISPATCH:
             dispatch_compute((uint32_t)r->x[0], (uint32_t)r->x[1], (uint32_t)r->x[2]);
+            gcopy_invalidate_all();
             if (st.program) {
                 static uint64_t seen[16];
                 static int nseen;
@@ -5598,6 +5638,7 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_UPDATE_UNIFORM_BUFFER:
             // (buffer, size, offset, dataSize, data): apply the update in command order
             memcpy((void *)(uintptr_t)(r->x[0] + r->x[2]), x, r->x[3]);
+            gcopy_invalidate_all();
             break;
         case CMD_FENCE_SYNC: {
             // The CPU may read GPU-written memory (compute results) once the fence is signaled.
@@ -5632,6 +5673,7 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_COPY_BUFFER_TO_BUFFER:
             renderer_flush();
             memmove((void *)(uintptr_t)r->x[1], (void *)(uintptr_t)r->x[0], r->x[2]);
+            gcopy_invalidate_all();
             break;
         default: break;
         }
@@ -5703,6 +5745,7 @@ void renderer_reset(void) {
 
 void backend_execute(uint64_t handle) {
     @autoreleasepool {
+        gcopy_invalidate_all();
         exec_list(handle, 0);
         static int sync_submit = -1;
         if (sync_submit < 0) sync_submit = getenv("LARECOMP_SYNC_SUBMIT") ? 1 : 0;

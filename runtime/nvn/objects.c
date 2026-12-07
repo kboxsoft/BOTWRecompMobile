@@ -462,7 +462,8 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         uint64_t q = sync_of(A(0))->seq;
         uint64_t gs = (q && rq_on()) ? rq_wait_item(q) : q;  // translated and submitted, then the GPU work
         // 1-frame sync lag (Android parity): overlap frame N+1 CPU/encoding with frame N GPU execution.
-        // LARECOMP_SYNC_LAG=0 disables; settles after 30 world frames so initial GPU readbacks stay exact.
+        // Safe because mutable guest UBOs are snapshotted per submission (ubo_ring_snap in metal/renderer.m,
+        // matching Vulkan guest_copy); LARECOMP_SYNC_LAG=0 disables.
         static int env_lag = -2;
         if (env_lag == -2) env_lag = getenv("LARECOMP_SYNC_LAG") ? atoi(getenv("LARECOMP_SYNC_LAG")) : 1;
         static uint64_t prev_newest_gs;

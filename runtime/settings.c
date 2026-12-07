@@ -80,6 +80,10 @@ Settings g_settings = {
     .thermal_cap = true,  // (hle/framepace.c: 60 / 45 fps drop to 30 while the phone is too hot)
     .res_mode = 1,  // (1x: the Switch's 900p scene, the HUD at the screen's resolution - Match display drew the scene at
                     // 2560x1440 on the POCO F7 Ultra: 22 fps)
+#elif defined(__APPLE__)
+    .show_fps = false,
+    .res_mode = 1,  // (1x: Switch 900p internal 3D scene upscaled via MetalFX to full Retina display, HUD at Retina)
+    .antialias = AA_OFF,
 #else
     .show_fps = false,
 #endif

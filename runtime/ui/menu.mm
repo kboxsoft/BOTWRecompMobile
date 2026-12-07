@@ -758,9 +758,14 @@ static void tab_display(void) {
     static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, 1, 2, 3, 4};
 #endif
     enum { RES_MATCH_AT = 3 };
+#if defined(__ANDROID__) || defined(__APPLE__)
+    enum { RES_DEFAULT_AT = 5 };  // (1x: settings.c)
+#else
+    enum { RES_DEFAULT_AT = RES_MATCH_AT };
+#endif
     enum { NRES = sizeof res_mode / sizeof res_mode[0] };
     {
-        int ri = RES_MATCH_AT;
+        int ri = RES_DEFAULT_AT;
         for (int i = 0; i < NRES; i++) if (res_mode[i] == g_settings.res_mode) ri = i;
         float sx, sy;
         renderer_get_scene_scale(&sx, &sy);
@@ -773,7 +778,7 @@ static void tab_display(void) {
                          1600.0 * sx, 900.0 * sy);
         if (g_settings.res_mode == RES_DYNAMIC && n > 0 && n < (int)sizeof d)
             snprintf(d + n, sizeof d - n, tr(" Dynamic: %.0f%% of the display right now."), output_scale_dynamic_factor() * 100);
-        if (opt_choice("Internal resolution", &ri, res, NRES, RES_MATCH_AT, d, false)) g_settings.res_mode = res_mode[ri];
+        if (opt_choice("Internal resolution", &ri, res, NRES, RES_DEFAULT_AT, d, false)) g_settings.res_mode = res_mode[ri];
     }
     {   // bilinear next to each OS's own upscaler (MetalFX on macOS) or AMD FSR 1 and Snapdragon GSR 1 (Vulkan)
 #ifdef __APPLE__
