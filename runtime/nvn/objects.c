@@ -296,11 +296,15 @@ NVN(nvnQueueFenceSync) {
     s->frame = renderer_present_count();
 }
 #else
+#if BOTW_BACKEND_METAL
+static uint64_t g_metal_newest_fence_q;
+#endif
 NVN(nvnQueueFenceSync) {
     NvnSync *s = sync_of(A(1));
     s->signaled = 1;
 #if BOTW_BACKEND_METAL
-    s->seq = rq_on() ? rq_fence_seq() : renderer_fence_seq();
+    if (rq_on()) s->seq = g_metal_newest_fence_q = rq_fence_seq();
+    else s->seq = renderer_fence_seq();
 #else
     s->seq = renderer_fence_seq();
 #endif
@@ -311,6 +315,7 @@ void nvn_sync_set_seq(uint64_t guest, uint64_t seq) {
     // (the render thread runs a list whose fences were numbered when it was queued; a later fence on the same sync
     // must keep its own item number - rqueue.c)
     if (rq_current_item()) return;
+    if (rq_on() && seq > g_metal_newest_fence_q) g_metal_newest_fence_q = seq;
 #endif
     NvnSync *s = sync_of(guest);
     s->signaled = 1;
@@ -454,9 +459,27 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     if (flush) { if (rq_on()) rq_flush(); else renderer_flush(); }
     else if (whole) { if (rq_on()) rq_drain(); renderer_sync(); }
     else {
-        uint64_t seq = sync_of(A(0))->seq;
-        if (seq && rq_on()) seq = rq_wait_item(seq);  // translated and submitted, then the GPU work
-        renderer_wait_seq(seq);  // only the submission that holds this fence
+        uint64_t q = sync_of(A(0))->seq;
+        uint64_t gs = (q && rq_on()) ? rq_wait_item(q) : q;  // translated and submitted, then the GPU work
+        // 1-frame sync lag (Android parity): overlap frame N+1 CPU/encoding with frame N GPU execution.
+        // LARECOMP_SYNC_LAG=0 disables; settles after 30 world frames so initial GPU readbacks stay exact.
+        static int env_lag = -2;
+        if (env_lag == -2) env_lag = getenv("LARECOMP_SYNC_LAG") ? atoi(getenv("LARECOMP_SYNC_LAG")) : 1;
+        static uint64_t prev_newest_gs;
+        bool newest = rq_on() && q && q == g_metal_newest_fence_q;
+        uint64_t target = gs;
+        if (newest) {
+            extern uint64_t renderer_present_count(void);
+            uint64_t now = renderer_present_count();
+            static uint64_t world_since;
+            bool world = !framepace_on_title() && now > 30;
+            if (!world) world_since = 0;
+            else if (!world_since) world_since = now;
+            bool lag_now = env_lag > 0 && world_since && now - world_since >= 30;
+            if (lag_now && prev_newest_gs && prev_newest_gs < gs) target = prev_newest_gs;
+            prev_newest_gs = gs;
+        }
+        renderer_wait_seq(target);
     }
 #else
     if (flush) renderer_flush();

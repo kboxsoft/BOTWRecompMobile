@@ -49,15 +49,25 @@ double gfx_display_hz(void) {
     const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(w));
     return m && m->refresh_rate > 0.0f ? (double)m->refresh_rate : 60.0;
 }
-double gfx_frame_gpu_ms(void) { return -1; }
-double gfx_frame_work_ms(void) { return -1; }
+static double g_smooth_gpu_ms = -1, g_smooth_work_ms = -1;
+void metal_note_frame_timing(double gpu_ms, double dt_ms) {
+    if (gpu_ms >= 0 && gpu_ms < 250.0)
+        g_smooth_gpu_ms = g_smooth_gpu_ms < 0 ? gpu_ms : g_smooth_gpu_ms + (gpu_ms - g_smooth_gpu_ms) * 0.2;
+    if (dt_ms > 0 && dt_ms < 100.0) {
+        double w = (gpu_ms >= 0 && gpu_ms < 100.0 && gpu_ms > dt_ms) ? gpu_ms : dt_ms;
+        g_smooth_work_ms = g_smooth_work_ms < 0 ? w : g_smooth_work_ms + (w - g_smooth_work_ms) * 0.2;
+    }
+}
+double gfx_frame_gpu_ms(void) { return g_smooth_gpu_ms; }
+double gfx_frame_work_ms(void) { return g_smooth_work_ms; }
 void gfx_pace_frame(void) {}
 uint64_t gfx_compiles_total(void) { return 0; }
 uint64_t gfx_skipped_total(void) { return 0; }
 uint64_t gfx_skipped_building_total(void) { return 0; }
 uint64_t gfx_last_gmem_store_seq(void) { return 0; }
 uint64_t gfx_last_writeback_seq(void) { return 0; }
-void gfx_ubo_inline_mark(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
+extern void renderer_ubo_inline_mark(uint64_t addr, uint64_t size);
+void gfx_ubo_inline_mark(uint64_t addr, uint64_t size) { renderer_ubo_inline_mark(addr, size); }
 
 bool gfx_async_on(void) { return false; }
 void gfx_async_drain(void) {}

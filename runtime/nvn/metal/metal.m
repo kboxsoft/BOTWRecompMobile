@@ -171,6 +171,20 @@ static MtlFormat mtl_format(uint32_t f) {
 
 bool renderer_format_is_depth(uint32_t f) { return f >= 0x31 && f <= 0x36; }
 bool renderer_format_has_stencil(uint32_t f) { return f == 0x31 || f == 0x35 || f == 0x36; }
+// Guest D16 (0x32): shadow maps (square 896x896x3, Less/LessEqual) stay native Depth16Unorm (half bandwidth, no
+// depth16_quant); 16:9 material-ID targets stay Depth32Float + unorm16 quantize to avoid TBDR Equal tile blocks.
+// LARECOMP_D16_NATIVE=1 forces native D16 everywhere; LARECOMP_D16_SHADOW_D32=1 reverts shadow maps to D32.
+bool renderer_depth16_is_native(const NvnTexture *t) {
+    static int mode = -1;
+    if (mode < 0) {
+        if (getenv("LARECOMP_D16_NATIVE")) mode = 2;
+        else if (getenv("LARECOMP_D16_SHADOW_D32")) mode = 0;
+        else mode = 1;
+    }
+    if (!t || t->format != 0x32) return false;
+    if (mode == 2) return true;
+    return mode == 1 && t->width == t->height;
+}
 // Hardware BC formats: every Apple Silicon Mac and Apple9+ iPhone/iPad. Set in backend_init; LARECOMP_NO_BC=1 forces
 // the CPU/fallback path on a Mac (testing), LARECOMP_BC_NATIVE=1 the native one where the device is not queried.
 bool g_bc_native = true;
@@ -425,7 +439,7 @@ static void create_backend_texture(NvnTexture *t, TexBackend *b) {
     MtlFormat mf = mtl_storage_format(t->format);
     MTLTextureDescriptor *d = [MTLTextureDescriptor new];
     d.textureType = mtl_tex_type(t->target, t->samples);
-    d.pixelFormat = mf.pf;
+    d.pixelFormat = renderer_depth16_is_native(t) ? MTLPixelFormatDepth16Unorm : mf.pf;
     b->sx = b->scalable ? g_rs[b->rs_group][0] : 1;
     b->sy = b->scalable ? g_rs[b->rs_group][1] : 1;
     uint32_t tw = t->width ? t->width : 1, th = t->height ? t->height : 1;
@@ -465,14 +479,14 @@ static void create_backend_texture(NvnTexture *t, TexBackend *b) {
                 (t->format == 0x29 || t->format == 0x3f || t->format == 0x2e || t->format == 0x2a ||
                  t->format == 0x2b || t->format == 0x2c))) {
         d.allowGPUOptimizedContents = NO;
-    } else if (!getenv("LARECOMP_OPT_RGBA8") &&
+    } else if (getenv("LARECOMP_NO_OPT_RGBA8") &&
                (t->format == 0x25 || t->format == 0x3d || t->format == 0x38 || t->format == 0x37) &&
                t->width >= 640 && t->height >= 360) {
-        // TBDR lossless compression on scene/display RGBA8 showed 32×32 black tiles in shrine gbuf/RS_SCENE
-        // (comp_wrt f0x25 + rs_samp 1280 f0x3d). Keep HDR optimized; opt back in with LARECOMP_OPT_RGBA8=1.
+        // Opt-out for TBDR lossless compression on scene/display RGBA8 (default ON since duplicate MRT fix resolved
+        // the 32x32 black tiles). Set LARECOMP_NO_OPT_RGBA8=1 to revert for A/B.
         d.allowGPUOptimizedContents = NO;
         static int once;
-        if (!once++) LOG("[metal] NO_OPT RGBA8 scene/display RTs (set LARECOMP_OPT_RGBA8=1 to revert)\n");
+        if (!once++) LOG("[metal] NO_OPT RGBA8 scene/display RTs (LARECOMP_NO_OPT_RGBA8=1)\n");
     }
     if (mf.force_alpha_one)
         d.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
@@ -513,8 +527,23 @@ static uint64_t g_frame_counter;  // presents so far (texture change detection r
 static uint64_t full_hash_budget, full_hash_budget_frame;
 
 static uint64_t hash_full(const uint8_t *p, uint64_t n) {
-    uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
+    uint64_t h0 = 0x9E3779B97F4A7C15ull ^ n;
+    uint64_t h1 = 0xBF58476D1CE4E5B9ull ^ (n << 1);
+    uint64_t h2 = 0x94D049BB133111EBull ^ (n >> 1);
+    uint64_t h3 = 0xD6E8FEB86659FD93ull ^ n;
     uint64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        uint64_t v0, v1, v2, v3;
+        memcpy(&v0, p + i, 8);
+        memcpy(&v1, p + i + 8, 8);
+        memcpy(&v2, p + i + 16, 8);
+        memcpy(&v3, p + i + 24, 8);
+        h0 = (h0 ^ v0) * 0x100000001B3ull;
+        h1 = (h1 ^ v1) * 0x100000001B3ull;
+        h2 = (h2 ^ v2) * 0x100000001B3ull;
+        h3 = (h3 ^ v3) * 0x100000001B3ull;
+    }
+    uint64_t h = (h0 ^ (h1 >> 17) ^ (h2 << 13) ^ (h3 >> 29));
     for (; i + 8 <= n; i += 8) {
         uint64_t v;
         memcpy(&v, p + i, 8);
@@ -522,32 +551,39 @@ static uint64_t hash_full(const uint8_t *p, uint64_t n) {
         h ^= h >> 29;
     }
     for (; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ull;
-    return h;
+    return h ^ (h >> 33);
 }
 
 static uint64_t fnv_sample(const uint8_t *p, uint64_t n) {
-    // cheap change detector: hash a strided sample of the data
-    uint64_t h = 1469598103934665603ull;
-    uint64_t step = n > 4096 ? n / 4096 : 1;
-    for (uint64_t i = 0; i < n; i += step) { h ^= p[i]; h *= 1099511628211ull; }
-    return h ^ n;
+    // cheap change detector: hash a strided 64-bit sample of the data (up to 256 x 8B = 2 KB sampled)
+    uint64_t h = 1469598103934665603ull ^ n;
+    if (n < 8) {
+        for (uint64_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
+        return h;
+    }
+    uint64_t step = n > 2048 ? ((n / 256) & ~7ull) : 8;
+    if (step < 8) step = 8;
+    for (uint64_t i = 0; i + 8 <= n; i += step) {
+        uint64_t v;
+        memcpy(&v, p + i, 8);
+        h = (h ^ v) * 1099511628211ull;
+    }
+    return h ^ (h >> 29);
 }
 
 // Upload all levels/layers from block-linear guest memory.
 static void upload_texture(NvnTexture *t, TexBackend *b, id<MTLBlitCommandEncoder> blit) {
     if (!t->addr || t->target == 10) return;
     if (b->uploaded && b->checked_frame == g_frame_counter) return;  // (fast exits before any layout math)
-    if (b->uploaded && !b->dynamic && ((g_frame_counter + ((uintptr_t)b >> 6)) & 7)) return;
+    static uint64_t check_mask = 0;
+    static int cm_init;
+    if (!cm_init) { cm_init = 1; const char *e = getenv("LARECOMP_TEX_CHECK_MASK"); check_mask = e ? strtoull(e, NULL, 0) : 31ull; }
+    // Textures that have never changed since upload (almost all: loaded from files) are re-checked every 32nd
+    // frame, staggered per texture; ones seen changing (glyph caches, video...) every frame.
+    if (b->uploaded && !b->dynamic && ((g_frame_counter + ((uintptr_t)b >> 6)) & check_mask)) return;
     const FormatInfo *fi = t->layout.fmt;
     MtlFormat mf = mtl_storage_format(t->format);
     uint64_t total = tegra_total_size(&t->layout);
-    // CPU-written textures (e.g. font glyph caches) change sparsely, so a strided sample can miss
-    // updates. Check at most once per frame; textures seen changing get a full hash every frame,
-    // the rest a full hash on a rotating ~16 MB/frame budget plus a cheap sample otherwise.
-    if (b->uploaded && b->checked_frame == g_frame_counter) return;
-    // Textures that have never changed since upload (almost all: loaded from files) are re-checked every 8th
-    // frame, staggered per texture; ones seen changing (glyph caches, video...) every frame.
-    if (b->uploaded && !b->dynamic && ((g_frame_counter + ((uintptr_t)b >> 6)) & 7)) return;
     b->checked_frame = g_frame_counter;
     // linear textures are the CPU-written kind (the font glyph cache, 1024x2048 R8, video): checked in full every
     // frame from the start - a strided sample missed newly rasterized glyphs, so characters of new text popped in
@@ -847,7 +883,13 @@ void backend_clear_window(void) {
         rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
-        [cb presentDrawable:drawable];
+        static int use_deadline = -1;
+        if (use_deadline < 0) use_deadline = getenv("LARECOMP_NO_PRESENT_DEADLINE") == NULL;
+        extern int framepace_target(void);
+        if (use_deadline && framepace_target() >= 60)
+            [cb presentDrawable:drawable atTime:CACurrentMediaTime() + 1.0 / 60.0];
+        else
+            [cb presentDrawable:drawable];
         [cb commit];
         [cb waitUntilCompleted];
     }
@@ -1284,12 +1326,17 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
         extern bool widescreen_allowed(void);
         // render scale + placement in the window: runtime/nvn/output_scale.c (Video tab "Internal resolution")
         extern uint64_t g_gpu_total_ns;
-        static uint64_t gpu_prev;
+        static uint64_t gpu_prev, work_prev_ns;
         uint64_t gpu_now = __atomic_load_n(&g_gpu_total_ns, __ATOMIC_RELAXED);
         double gpu_ms = gpu_prev ? (gpu_now - gpu_prev) / 1e6 : -1;
         gpu_prev = gpu_now;
+        uint64_t now_ns = SDL_GetTicksNS();
+        double dt_ms = work_prev_ns && now_ns > work_prev_ns ? (now_ns - work_prev_ns) / 1e6 : -1;
+        work_prev_ns = now_ns;
+        extern void metal_note_frame_timing(double gpu_ms, double dt_ms);
+        metal_note_frame_timing(gpu_ms, dt_ms);
         OutScale os;
-        output_scale(dw, dh, widescreen_allowed(), SDL_GetTicksNS() / 1e9, gpu_ms, &os);
+        output_scale(dw, dh, widescreen_allowed(), now_ns / 1e9, gpu_ms, &os);
         double sx = os.sx, sy = os.sy, vx = os.vx, vy = os.vy, vw = os.vw, vh = os.vh, shape = os.shape;
         bool reshape = shape != 1.0;
         // interiors / dungeons: their 16:9 centre, or the part inside a room wider than one screen
@@ -1310,7 +1357,9 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
         if (b && b->tex) {
             id<MTLTexture> src = raw_view(b->tex);
             // SMAA (Video tab "Anti-aliasing"): first, at the game image's size (MetalFX then upscales its result)
-            if (g_settings.antialias == AA_SMAA) {
+            static int aa_env = -2;
+            if (aa_env == -2) { const char *e = getenv("LARECOMP_AA"); aa_env = e ? (!strcmp(e, "off") || !strcmp(e, "0") ? 0 : 1) : -1; }
+            if (aa_env >= 0 ? aa_env != 0 : g_settings.antialias == AA_SMAA) {
                 [enc endEncoding];
                 src = smaa_encode(cb, src);
                 MTLRenderPassDescriptor *rp2 = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1381,7 +1430,13 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
             [bl copyFromTexture:drawable.texture toTexture:shot_tex];
             [bl endEncoding];
         }
-        [cb presentDrawable:drawable];
+        static int use_deadline = -1;
+        if (use_deadline < 0) use_deadline = getenv("LARECOMP_NO_PRESENT_DEADLINE") == NULL;
+        extern int framepace_target(void);
+        if (use_deadline && framepace_target() >= 60)
+            [cb presentDrawable:drawable atTime:CACurrentMediaTime() + 1.0 / 60.0];
+        else
+            [cb presentDrawable:drawable];
         [cb commit];
         if (shot_tex) {
             [cb waitUntilCompleted];

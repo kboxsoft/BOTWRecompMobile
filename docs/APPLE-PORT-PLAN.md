@@ -363,14 +363,15 @@ BOTWRecompMobile/
 ## 10. 实时进度追踪与接力日志（Relay Ledger）
 
 ### 当前接力指针
-- **当前阶段**：M1c-1 画质/性能收口 — **Feedback 竖条纹雾翳已根治；color-decomp 往返默认关闭；`[trace-*]` 探针已清理**（未 commit/push）
-- **默认配置**（Feedback ON + 阴影 ON + Retina 1.6x，2048×1152→2560×1440）现状：神庙 `v190/build/final_shrine.png` 大门/立柱/红色电路清晰、无雾翳、无 32×32 块、铺满画布；同温度背靠背 **24.1 fps**（旧 color-decomp 行为 20.2 fps）。本机 M4/16 GB 连续跑后明显热降频：同一会话内 `NO_FEEDBACK` 基线从 27 掉到 20 fps，**跨时段 fps 不可比，只认背靠背 A/B**。30 fps 尚未稳定达到。
-- **第 1000 帧逐 CB GPU（修复后 `trace5.log`，合计 ≈36 ms）**：CB3 G-buffer 8.9 ms（2506 draws、12 次 fbcopy）> CB4 阴影 896²×3（0x32）+ 半分辨率 8.4 ms（1000 draws、8 dispatch）> CB5 matid/第二 gbuf/半分辨率光照 6.0 ms > CB13 最终合成/MetalFX/UI 3.8 ms > CB6 延迟光照 2.9 ms（修前 11.1 ms）> CB8 bloom 链 2.8 ms。
-- **下一轮精确入口**（`runtime/nvn/metal/renderer.m`）：
-  1. **CB3 的 12 次/帧全屏 fbcopy**：`resolve_feedback()` 中 gbuf 贴花 FS `72db1e5a00`/`72db1d9700`/`72d9e8f600`（采样 slot1 0x38 / slot3 0x25 / slot7 0xa）与 `72db2ce900`（slot0 0x25）。可做：仅拷 scissor/绘制包围盒区域，或对“只读本像素”的读取改 Metal programmable blending（`[[color(n)]]`，需 `translate.c` 识别 fragcoord 采样）。
-  2. **0x32 soft Equal 关掉 early-Z**（`translate.c` soft_d 读+`discard_fragment`，lighting 9 个全屏 draw 每像素都跑）：评估 matid 写入时 `[[stencil]]` 导出 + 硬件 stencil Equal 路由。
-  3. 默认诊断 LOG 已关：`[cclear]`/`[dclear]` → `LARECOMP_LOG_CLEARS`；`[eq-hist]` → `LARECOMP_LOG_EQ_HIST`；`[metalfx]` 尺寸变化 → `LARECOMP_LOG_METALFX` 或 `LARECOMP_LOG_SCENE_OUT`。不支持/FAILED 仍会打印。
-  4. 主世界开阔地验收：`save_0/1`（03:47 手动档）出生在神庙出口隧道，需攀爬；读档脚本见本节接力日志首条。
+- **当前阶段**：M1c-1 性能优化第一轮落地 — **6 项 Metal GPU/CPU 优化 + 1 帧 `sync_lag` 已合入；主世界初始台地阴影目视验收通过；`MTL_DEBUG_LAYER=1` 0 报错**（未 commit/push）
+- **背靠背实测进展（主世界初始台地，frame 950–1050 稳态）**：
+  - **720p（`--hidden` 0.8×）**：优化前 `perf_head_base.log` **40.1 fps**（`waits fence 157ms/80`）→ 优化后 `perf_opt2_noaa.log` **46.5 fps**（峰值 **59.0 fps**，`waits fence 0ms/0`，**+16.0%**）。
+  - **2560×1440（`LARECOMP_WINDOW=2560x1440`）**：全关优化 `ab_1440_old.log` **31.2 fps**（`waits fence 198ms/63`）→ 全开优化 `ab_1440_new.log` **31.8–36.1 fps**（`waits fence 0ms/0`，GPU 100% 满载）→ 配合 `LARECOMP_SCALE=1 LARECOMP_AA=off LARECOMP_OPT_RGBA8=1`（`ab_1440_1x_mfx.log`）达 **40.2 fps**（峰值 **49.9 fps**，显存 `1199→697 MB`，总内存 `4014→3190 MB`）。
+- **已验证视觉**：主世界初始台地截图 `v190/build/perf_opt2_smaa.png`、`perf_opt2_1x.png`、`ab_1440_1x_mfx.png` 阴影清晰（原生 `Depth16Unorm` 树叶斑驳阴影无瑕疵）、林克不沉地、无 32×32 块、无 Feedback 雾翳；`OPT_RGBA8=1` 无回归。
+- **下一轮精确入口（从 40–47 fps 推向 60 fps 的两大剩余 GPU 瓶颈）**：
+  1. **CB3 的 26 次/帧（CB3 占 12 次）全屏 `fbcopy`**：实测贴花 scissor 多为全屏，局部 scissor 拷贝收益有限；需对只读本像素的贴花 FS（`72db1e5a00`/`72db1d9700`/`72d9e8f600`/`72db2ce900`）在 `translate.c` 识别 `gl_FragCoord` 采样改 **Metal Programmable Blending (`[[color(n)]]`)**，消除 G-buffer 断 pass 与全屏 blit。
+  2. **0x32 soft Equal 关掉 early-Z**：评估 matid 写入时 `[[stencil]]` 导出 + 硬件 Stencil Equal 路由，恢复延迟光照 9 个全屏 draw 的 Early-Stencil 剔除。
+  3. **macOS 默认配置与可选帧生成**：评估将 macOS 默认 `LARECOMP_OPT_RGBA8` 改回开启、`res_mode` 预设 `1x`/`dynamic` + MetalFX，以及后续 M3b 接入 `LASRecomp/runtime/nvn/interp.c` 原生 Metal 插帧。
 
 
 ### 阶段任务清单
@@ -397,6 +398,20 @@ BOTWRecompMobile/
   - [ ] `M2c-1` 8 GB / 6 GB iPhone 真机 30+ 分钟压测、免复制 16 GB `romfs` 与三端 Co-op 联机同步验收
 
 ### 接力日志
+- **`2026-12-07 19:05` | M1c-1：Metal 后端第一轮 FPS 优化（GPU 清屏/D16 阴影 + CPU UBO 零拷贝/状态去重 + `sync_lag`）**
+  - **完成内容**：
+    1. **原生 `MTLLoadActionClear` 折叠**（`renderer.m`）：pass 开头全屏清屏（`CMD_CLEAR_COLOR`/`CMD_CLEAR_DEPTH_STENCIL`）折叠进 `begin_pass()` 的 `MTLLoadActionClear`（`LARECOMP_NO_LOAD_CLEAR=1` 可关），避免整屏 `MTLLoadActionLoad` + 全屏三角形；fallback `clear()` 的 `MTLDepthStencilState` 改为缓存；全屏 `draw_copy()` 改 `MTLLoadActionDontCare`。
+    2. **阴影图原生 `Depth16Unorm` + 去小深度冗余 blit**（`metal.m`/`renderer.m`）：新增 `renderer_depth16_is_native()`，方形 `0x32` 阴影图（896×896×3）改回原生 `Depth16Unorm` 并跳过 `depth16_quant`（16:9 matid 保持 D32 量化；`LARECOMP_D16_SHADOW_D32=1` 可回退）；深度未压缩时默认跳过 `end_pass()` 小 `0x34` 双 blit；补接 `g_settings.shadows` / `LARECOMP_SHADOWS` 跳过非场景纯深度阴影 pass。
+    3. **UBO 零拷贝直绑**（`cmdbuf.c`/`backend_gfx.m`/`renderer.m`）：全平台开放 `gfx_ubo_inline_mark`，Metal 实现 256B 块级 `ubo_inline` 脏表；未被 `CMD_UPDATE_UNIFORM_BUFFER` 改写且无需 patch 的 UBO 及编译常量 `k==1` 直接零拷贝绑定 `g_guest_buffer`（`LARECOMP_NO_UBO_DIRECT=1` 可关），空 UBO 复用静态 `zero_buf`。
+    4. **Encoder 状态去重**（`renderer.m`）：新增 `ec` 镜像缓存（pipeline、dss、depthClip、cull、winding、fill、stencilRef、blendColor、viewport、scissor、tex/smp/buf+offset；`LARECOMP_NO_ENC_CACHE=1` 可关）。
+    5. **Metal 1 帧 `sync_lag` 与帧耗时/deadline 接入**（`objects.c`/`metal.m`/`backend_gfx.m`）：`nvnSyncWait` 在 Metal 端等待翻译完成后对最新 fence 滞后 1 帧等待 GPU（30 帧 world settle 后生效，`LARECOMP_SYNC_LAG=0` 可关），`waits fence` 降至 0；接通 `gfx_frame_gpu_ms()`/`gfx_frame_work_ms()` 与 `presentDrawable:atTime:`（`LARECOMP_NO_PRESENT_DEADLINE=1` 可关）；新增 `LARECOMP_AA=off|smaa` 便于 A/B；`resolve_feedback()` 支持 2D 单 mip 局部 scissor 拷贝（`LARECOMP_NO_FB_SCISSOR=1` 可关）。
+  - **改动文件**：`runtime/nvn/cmdbuf.c`、`runtime/nvn/objects.c`、`runtime/nvn/metal/{metal.m,renderer.m,backend_gfx.m}`、`docs/APPLE-PORT-PLAN.md`。
+  - **验证结果**：
+    - `make -j10 app`、`tools/test_apple_compile.sh`（71 sources）、`tools/test_msl_paths.sh`（8 metal files）、`tools/test_rqueue.sh`、`tools/test_bc_fallback.sh` 全部通过；`MTL_DEBUG_LAYER=1` 跑至 1050 帧 **0 条验证错误**。
+    - 主世界初始台地实测：720p **40.1 → 46.5 fps**（峰值 59.0 fps，`waits fence 157ms → 0ms`）；2560×1440 同温度背靠背全关 **31.2 fps** → 全开 **31.8–36.1 fps** → `1x + MetalFX + 关 SMAA + OPT_RGBA8=1` **40.2 fps**（峰值 49.9 fps，显存 -42%）。
+    - 目视验收：`v190/build/perf_opt2_smaa.png`、`perf_opt2_1x.png`、`ab_1440_1x_mfx.png` 初始台地开阔地阴影清晰、林克站地稳固、无块状/雾翳。
+  - **下一步入口**：见「当前接力指针」第 1–2 项（CB3 贴花 Metal Programmable Blending `[[color(n)]]` + `0x32` 硬件 Stencil Equal 路由）。
+
 - **`2026-12-06 20:05` | M1c-1：Feedback 雾翳根因（快照只拷 mip0/绕过 view）+ color-decomp 默认关 + 清理 trace 探针**
   - **否定旧假设**：雾翳不是 `snapshots_mark_fb_dirty` 的 fbd=1 过期复用——`LARECOMP_NO_SNAPSHOT_REUSE=1`（每次新拷贝，~3 fps）截图 `v190/build/ref_noreuse.png` 同样有竖条纹雾。
   - **二分定位**（临时开关，已删除）：只把 color slot0 改为原地读（`live_1.png`）雾翳消失；slot1/3/7（`live_8a.png`）、depth（`live_100.png`）无效；只放过 0x25 的 slot0（`live1_25.png`）或把它换成黑图（`zero1_25.png`）仍有雾 → 元凶是 slot0 的 **0x3f 后处理链**（256×144/640×360，光柱/模糊）。
@@ -1065,3 +1080,24 @@ BOTWRecompMobile/
     - 块状伪影根治（D16→D32+量化/清深度/强制 store **不足**）；下一步建议：把 material-ID 从 depth Equal 改为 **颜色/模板侧车**（或 FS 内采样深度做 Equal+discard），并继续查 `72cb6d6200` 写后的 depth raw 是否本身已按 tile 损坏。
     - `snapshots_mark_fb_dirty` 延迟 flush 全量移植、动态分辨率 `up_fix`/`up_patch`（`LARECOMP_NO_SCALE` 仍需）、`LARECOMP_OPT_DEPTH` 最终删除。
   - **下一步入口**：在 `renderer.m` 对 ds Equal/NotEqual + `format==0x32` 做「硬件深度测 → 采样 depth 纹理 + discard」旁路实验（可先只挡 `72cb759900` 类无纹理填充）；同步导出 material-ID depth 的 `LARECOMP_DUMP_DEPTH` 可视化；动态分辨率与 fbcopy 延迟 dirty 并行。
+- **`2026-12-07` | macOS Metal 60 FPS 性能优化（Round 1–3：实现初始台地 1.0× + MetalFX → 1440p 稳态 60.0 fps）**
+  - **落地改动**（`runtime/nvn/cmdbuf.c`、`runtime/nvn/objects.c`、`runtime/nvn/metal/{backend_gfx.m,metal.m,renderer.m}`，未改 Android Vulkan 路径）：
+    1. **原生 `MTLLoadActionClear` 折叠与 Clear DSS 缓存**（`renderer.m`）：pass 起始全屏浮点 `CMD_CLEAR_COLOR` 与 `CMD_CLEAR_DEPTH_STENCIL` 折叠进 `begin_pass()`，fallback `clear()` 缓存 `cdss_tab[32]`，全屏 `draw_copy()` 使用 `MTLLoadActionDontCare`（`LARECOMP_NO_LOAD_CLEAR=1` 可关）。
+    2. **Shadow Map 原生 `Depth16Unorm` + 小深度 `depth-decomp` 跳过 + `g_settings.shadows` 接线**（`metal.m`/`renderer.m`）：正方形 `0x32` 阴影贴图走原生 `Depth16Unorm` 并跳过 `depth16_quant` 与 256× bias 缩放（16:9 matid 保持 `Depth32Float`）；`allowGPUOptimizedContents=NO` 时跳过 `<640×360` `0x34` 冗余 double-blit；Metal `draw()` 接入 `g_settings.shadows` / `LARECOMP_SHADOWS`。
+    3. **UBO 零拷贝直绑 `g_guest_buffer` + 编码器状态镜像缓存**（`cmdbuf.c`/`backend_gfx.m`/`renderer.m`）：开放 `gfx_ubo_inline_mark()` 256B block 脏表（带 `ubo_inline_count` 与 min/max block 快速短路），未内联改写的对齐 heap UBO 与不可变编译器常量（`k==1`）直绑 `g_guest_buffer`；新增 `ec` 镜像缓存去重管线/DSS/视口/裁剪/纹理/采样器/缓冲状态。
+    4. **1 帧 `sync_lag` + 帧耗时接入 + `presentDrawable:atTime:` + `LARECOMP_AA` + scissor 裁剪 fbcopy**（`objects.c`/`metal.m`/`backend_gfx.m`/`renderer.m`）：消除 `waits fence` 停顿；接入 `gfx_frame_gpu_ms()`/`gfx_frame_work_ms()`；60 fps 目标启用 deadline present；2D 单层反馈拷贝按物理 scissor 裁剪。
+    5. **GPU 压缩 RT + 硬件 `Depth32Float` Early-Z**（`metal.m`/`renderer.m`）：默认开启 `>=640×360` RGBA8/RGB10A2/sRGB RT 的 `allowGPUOptimizedContents=YES`（`LARECOMP_NO_OPT_RGBA8=1` 可关）；`soft_depth_cmp` 默认关闭（`LARECOMP_SOFT_DEPTH=1` 可回退），恢复硬件 Equal/NotEqual Early-Z。
+    6. **根治渲染线程 CPU/停顿热点**（基于 macOS `sample` 采样，`renderer.m`/`metal.m`）：
+       - `linear_writeback()`（原占渲染线程 35.7% 停顿）：对齐且在 heap 内的线性 RT 直接 GPU blit 至 `g_guest_buffer`，零临时 buffer、零 flush、零 `[c waitUntilCompleted]`；非对齐回退走 `addCompletedHandler` 异步回写（`LARECOMP_WB_SYNC=1` 可回退）。
+       - `upload_texture()`（原占 9.7%）：4 路展开 64-bit `hash_full` + 64-bit 抽样 `fnv_sample` + 静态纹理复检间隔 8→32 帧（`LARECOMP_TEX_CHECK_MASK` 可调）。
+       - `bind_cbufs()`（原占 7.0%）：新增 `ring_alloc_raw()` 与 `ring_ptr` 缓存，仅清零 `alloc_sz - ncopy` 尾部；`pipeline_state_hash()` 改 64-bit `hmix64()`；缓存热路径 `getenv()`（`LARECOMP_DUMP_DEPTH`、`LARECOMP_DUMP_LIGHT`、`LARECOMP_CHUNK_BREAK_D34`）。
+  - **实测基准（Apple M4 16 GB，初始台地主世界稳态，`v190`）**：
+    - `1.0x + MetalFX -> 2560×1440 (Retina), AA=off`：**60.0–60.7 fps**（max 18–24 ms，`waits fence 0ms/0`，[wb_diag.png](file:///Volumes/MacOS_External_SSD/BOTWRecompMobile/v190/build/wb_diag.png) 蓝天草地树影完全正常）。
+    - `0.75x + MetalFX -> 2560×1440 (Retina), AA=off`：**58.1–60.0 fps**（较 Round 2 的 44.3 fps 提升 **+31%–35%**，[r3_075x_mfx.png](file:///Volumes/MacOS_External_SSD/BOTWRecompMobile/v190/build/r3_075x_mfx.png)、[bench_075x_mfx.png](file:///Volumes/MacOS_External_SSD/BOTWRecompMobile/v190/build/bench_075x_mfx.png) 画面干净）。
+    - `720p (0.8x)`：基线 40.1 fps → **46.5+ fps（峰值 59.0 fps）**。
+    - `Match 1.6x 原生 1440p + SMAA`：31.2 → **32.2 fps**（该档位已纯 GPU 像素/fbcopy 2.63 MP 受限）。
+  - **验证**：`make -j10 app` 退出 0；`tools/test_apple_compile.sh`（71 sources）、`tools/test_msl_paths.sh`（8 files）、`tools/test_rqueue.sh`、`tools/test_bc_fallback.sh`、`tools/test_linear_wb.sh`、`git diff --check` 全部通过；`MTL_DEBUG_LAYER=1` 0 条 Metal API 校验错误。
+  - **偶发黑/棕/灰天根因定位与彻底修复（Sticky Encoder `color_remap` 缓存键缺失 + BC4 3D 视图修复）**：
+    - **真正根因**：通过 `LARECOMP_DEBUG_FRAME=1000` 逐 pass 对比黑天局与蓝天局（`cloud_dbg.log` vs `cloud_dbg2.log`、`pass_080.png` vs `pass_082.png`），证实不是夜晚/天气/云层着色器/3D 噪声，而是天空穹顶着色器（`vs=72cb88d400 fs=72cb890500`）同时用于 `64×64` 环境 cubemap（`g_rt_remap[0]=0` → `[[color(0)]]`）和 `1600×900` 主场景 G-buffer（sticky encoder 重映射 `g_rt_remap[0]=5` → `[[color(5)]]`），而 `get_program()`（`runtime/nvn/metal/renderer.m`）的快速哈希 `h` 与字典键 `key` **均未包含 `fkey->color_remap[0..7]`**！当 `64×64` cubemap 先编译时，主场景天空穹顶复用了 `[[color(0)]]` 变体把蓝天写进错位 RT，HDR 槽 5 保持全黑 `#000000`，后续正常白云叠在黑底上便呈现黑/棕/深灰天空。
+    - **彻底修复**（`runtime/nvn/metal/renderer.m`）：① `get_program()` 哈希 `h` 与 `NSString *key` 补齐 `fkey->color_remap[0..7]`（`rm%02x...` 显式编码防 elide）；② `pipeline_state_hash()` 补齐 `g_rt_remap` 与 `g_enc_col_active`；③ 顺带修复 `bc_shadow_pf()`/`bc_slot_resolve()`（macOS 原生 BC4 渲染目标走 shadow + GPU-to-GPU 原始块直拷）、`bc_shadow_fill()` 3D `sourceBytesPerImage: row * hb` 越界及离屏烘焙目标同步编译（`LARECOMP_NO_SYNC_BAKE=1` 可关）。
+    - **最终验证**：连续 3 轮初始台地实测 + 1 轮 `MTL_DEBUG_LAYER=1` 共 **4/4 纯净蓝天 + 正常白云**（[sky_fix_1.png](file:///Volumes/MacOS_External_SSD/BOTWRecompMobile/v190/build/sky_fix_1.png)、[sky_fix_2.png](file:///Volumes/MacOS_External_SSD/BOTWRecompMobile/v190/build/sky_fix_2.png)、[sky_fix_3.png](file:///Volumes/MacOS_External_SSD/BOTWRecompMobile/v190/build/sky_fix_3.png)、[sky_fix_dbg.png](file:///Volumes/MacOS_External_SSD/BOTWRecompMobile/v190/build/sky_fix_dbg.png)），`1.0x + MetalFX -> 2560×1440 (AA=off)` 保持 **58.0–60.1 fps**（Run 3 `60.1 fps max 18ms`），`MTL_DEBUG_LAYER=1` 0 条校验错误，全部 5 项单测与 `git diff --check` 通过。
