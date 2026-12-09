@@ -994,6 +994,23 @@ static void tab_about(void) {
                        "the app starts again."))
             settings_save();
     }
+    {   // the spoken voices, apart from the text above (runtime/services/fs.c: Voice/<folder>/ served from the
+        // folder of this language): e.g. Chinese text - which has no recorded voices, so the game speaks Japanese -
+        // heard in English. Auto keeps the game's own pairing of text and voices.
+        static const int voice_codes[] = {0, 1, 2, 3, 4, 5, 6, 8, 13};  // (g_language_codes: only the ones with voices)
+        const char *voice_names[] = {tr("Auto (follow text)"), tr(g_language_names[1]), tr(g_language_names[2]),
+                                     tr(g_language_names[3]), tr(g_language_names[4]), tr(g_language_names[5]),
+                                     tr(g_language_names[6]), tr(g_language_names[8]), tr(g_language_names[13])};
+        int pick = 0;
+        for (int i = 0; i < (int)(sizeof voice_codes / sizeof *voice_codes); i++)
+            if (voice_codes[i] == g_settings.voice_language) pick = i;
+        if (opt_choice("Voice language", &pick, voice_names, (int)(sizeof voice_codes / sizeof *voice_codes), 0,
+                       "The language of the spoken voices, apart from the text language above: Auto follows the text "
+                       "as the game does (Chinese and Korean text have no recorded voices, so they are spoken in "
+                       "Japanese). The voices change when the game restarts (Quit -> Title screen, then Play). Lines "
+                       "with no recording in the chosen language keep the text language's voice."))
+            g_settings.voice_language = voice_codes[pick], settings_save();
+    }
     opt_section("Controls");
     if (opt_toggle("Motion controls", &g_settings.motion, true,  // (runtime/hle/motion.c)
                    "The phone's gyroscope - or a controller's that has one - aims the bow and the Sheikah Slate's camera and "

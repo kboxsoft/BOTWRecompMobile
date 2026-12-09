@@ -120,6 +120,8 @@ typedef struct {
     float touch_cam_sens, touch_cam_sens_y, touch_cam_aim;
 #endif
     int language;        // LANG_AUTO or an index into g_language_codes: the game's text language
+    int voice_language;  // LANG_AUTO (the game's own voice for the text language, e.g. Japanese for Chinese) or an
+                         // index into g_language_codes: the spoken voices, independent of the text language
     bool aspect_asked;   // the start screen's one-time "authentic 16:9 or unlocked?" question was answered
     bool menu_tip_seen;  // the start screen's one-time "how to open the menu" note was shown (first PLAY ever)
     char mods_off[512];  // game mods turned off (runtime/mods.c: their folder names, separated by '|')
@@ -154,6 +156,11 @@ void settings_reset_defaults(void);
 const char *settings_language(void);
 // That code's name for the menu ("Spanish")
 const char *settings_language_name(void);
+// The Voice/ folder of the chosen voice language ("USen", "JPja", ...), or NULL to follow the text language as
+// the game itself does: Chinese/Korean text has no recorded voices, so the game falls back to Japanese there.
+const char *settings_voice_folder(void);
+// The Voice/ folder the game itself picks for the current text language (always one of the folders above).
+const char *settings_text_voice_folder(void);
 // Android: the language of the menus' own text (ui/i18n.mm), from the phone's first preferred language: "pt", "es", "fr",
 // "de", "it", "nl", "ru", "ja", "ko", "zh-Hans", "zh-Hant" (the game's languages), else "en". LARECOMP_HOST_LANG=<code>
 // (tests). Elsewhere "en".

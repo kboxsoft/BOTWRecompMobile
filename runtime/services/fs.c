@@ -209,6 +209,11 @@ static int rom_cmp(const void *a, const void *b) {
     return x->off < y->off ? -1 : x->off > y->off;
 }
 
+// Voice-language redirect (rom_index below): entries sorted by path, looked up by the wanted Voice/ path.
+static int voice_path_cmp(const void *a, const void *b) {
+    return strcmp((*(RomFile *const *)a)->path, (*(RomFile *const *)b)->path);
+}
+
 static void rom_dir_path(const uint8_t *dmeta, uint32_t dsize, uint32_t dir, char *out, size_t cap) {
     char parts[16][256];
     int n = 0;
@@ -474,10 +479,54 @@ static void rom_index(int fd) {
     if (!R->dlc) coop_overlay_prepare(fd);
     mods_scan();
     mods_select_dlc(R->dlc);  // (the DLC's image: the mods of its title)
+    // Voice language (runtime/settings.c, settings_voice_folder): the game picks its voices from the same system
+    // language as its text, and some text languages have no recorded voices (Chinese/Korean text speaks Japanese).
+    // With a voice language chosen, that folder's Voice/<folder>/ files (the only ones the game opens for this
+    // text language) are served from the same-named file of the chosen folder: the file-meta table is patched
+    // (as for a mod below) to point at that file's own data in this image - no copy. Files the chosen folder
+    // doesn't have keep the text language's voice (a few Japanese-only demo lines stay Japanese), Voice/Common
+    // (the shared grunts) is never redirected, and a mod replacing the file still wins; the text
+    // (Pack/Bootup_*.pack etc.) is untouched, so e.g. Chinese text can be heard in English.
+    const char *voice_folder = settings_voice_folder();
+    const char *text_folder = voice_folder ? settings_text_voice_folder() : NULL;
+    RomFile **voice_known = NULL;
+    if (voice_folder) {
+        voice_known = malloc(sizeof *voice_known * (rom_nfiles ? rom_nfiles : 1));
+        for (int i = 0; i < rom_nfiles; i++) voice_known[i] = &rom_files[i];
+        qsort(voice_known, rom_nfiles, sizeof *voice_known, voice_path_cmp);
+    }
+    int voice_redirected = 0;
     for (int i = 0; i < rom_nfiles; i++) {
         char host[1200];
         uint64_t raw = 0;
         if (!(!R->dlc && mods_override(rom_files[i].path, host, sizeof host)) && !mods_romfs_override(rom_files[i].path, host, sizeof host)) {
+            if (voice_folder && !strncmp(rom_files[i].path, "Voice/", 6)) {
+                const char *folder = rom_files[i].path + 6, *slash = strchr(folder, '/');
+                size_t flen = slash ? (size_t)(slash - folder) : 0;
+                if (slash && flen == strlen(text_folder) && !strncmp(folder, text_folder, flen) &&
+                    (flen != strlen(voice_folder) || strncmp(folder, voice_folder, flen))) {
+                    char target[1024];
+                    snprintf(target, sizeof target, "Voice/%s/%s", voice_folder, slash + 1);
+                    RomFile key = {0};
+                    key.path = target;
+                    RomFile *keyp = &key;
+                    RomFile **hit = bsearch(&keyp, voice_known, rom_nfiles, sizeof *voice_known, voice_path_cmp);
+                    if (hit) {
+                        if (!ov_meta) {
+                            ov_meta = malloc(fsz);
+                            memcpy(ov_meta, fmeta, fsz);
+                            ov_meta_off = foff;
+                            ov_meta_size = fsz;
+                            ov_end = (img_size(fd) + 0xF) & ~0xFull;
+                        }
+                        uint64_t rel = (*hit)->off - rom_data_off, size = (*hit)->size;
+                        memcpy(ov_meta + rom_files[i].meta + 8, &rel, 8);
+                        memcpy(ov_meta + rom_files[i].meta + 0x10, &size, 8);
+                        voice_redirected++;
+                        continue;
+                    }
+                }
+            }
             // X.s<ext> (Yaz0) asked for, the mod has X.<ext>: wrapped (yaz0_read)
             const char *dot = strrchr(rom_files[i].path, '.');
             if (!dot || dot[1] != 's' || !dot[2] || strchr(dot, '/')) continue;
@@ -512,6 +561,9 @@ static void rom_index(int fd) {
         ov_n++;
         ov_end = (ov_end + size + 0xF) & ~0xFull;
     }
+    if (voice_redirected)
+        LOG("[fs] voice language %s: %d voice files played in it (text language unchanged)\n", voice_folder, voice_redirected);
+    free(voice_known);
     if (ov_n) LOG("[fs] mods: %d romfs files replaced\n", ov_n);
     if (ov_meta) { patches[npatches++] = (Patch){ov_meta_off, ov_meta_size, ov_meta}; }
     add_new_files(fd, h, dmeta, dsz, fsz);

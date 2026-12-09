@@ -224,6 +224,27 @@ const char *settings_language_name(void) {
     return "English";
 }
 
+// A text language code -> the game's Voice/ folder for it (its RomFS carries recorded voices only for ja/en/es/
+// fr/de/it/ru + Latin-American Spanish; the other text languages - nl, ko, zh-Hans/zh-Hant, pt-BR - have none and
+// the game falls back (USen for nl/pt, JPja for ko/zh), as this maps them too, so any choice works).
+// fr-CA maps to EUfr: Voice/USfr has only a few stream files of its own, the rest of the French voices are EUfr's.
+static const char *voice_folder_of(const char *code) {
+    static const char *const folder[N_LANGUAGES] = {NULL, "JPja", "USen", "EUes", "EUfr", "EUde", "EUit", "USen",
+                                                    "EUru", "JPja", "JPja", "JPja", "USen", "USes", "EUfr"};
+    for (int i = 1; i < N_LANGUAGES; i++)
+        if (!strcmp(code, g_language_codes[i])) return folder[i];
+    return "USen";
+}
+
+const char *settings_voice_folder(void) {
+    int i = g_settings.voice_language;
+    return i > LANG_AUTO && i < N_LANGUAGES ? voice_folder_of(g_language_codes[i]) : NULL;
+}
+
+// The Voice/ folder the game itself picks for the current text language: the only one it opens, so the only one a
+// different voice language needs redirecting (runtime/services/fs.c).
+const char *settings_text_voice_folder(void) { return voice_folder_of(settings_language()); }
+
 static pthread_mutex_t g_settings_lock = PTHREAD_MUTEX_INITIALIZER;
 static Settings g_defaults;  // (the defaults above, kept before the file overrides them: settings_reset_defaults)
 static bool g_have_defaults;
@@ -432,6 +453,12 @@ void settings_load(void) {
             for (int i = 1; i < N_LANGUAGES; i++)
                 if (!strcmp(v, g_language_codes[i])) g_settings.language = i;
         }
+        else if (!strcmp(key, "voice_language")) {  // (the spoken voices, apart from the text language above)
+            g_settings.voice_language = LANG_AUTO;
+            const char *v = !strcmp(val, "zh-CN") ? "zh-Hans" : !strcmp(val, "zh-TW") ? "zh-Hant" : val;
+            for (int i = 1; i < N_LANGUAGES; i++)
+                if (!strcmp(v, g_language_codes[i])) g_settings.voice_language = i;
+        }
         else if (!strcmp(key, "menu_tip_seen")) g_settings.menu_tip_seen = atoi(val) != 0, tip_key = true;
         else if (!strcmp(key, "mods_off")) snprintf(g_settings.mods_off, sizeof g_settings.mods_off, "%s", val);
         else if (!strcmp(key, "coop_enabled")) g_settings.coop_enabled = atoi(val) != 0;
@@ -544,6 +571,10 @@ static void settings_save_locked(void) {
     else fprintf(f, "resolution = match\n");
     fprintf(f, "language = %s\n", g_language_codes[g_settings.language > LANG_AUTO && g_settings.language < N_LANGUAGES
                                                      ? g_settings.language : LANG_AUTO]);
+    fprintf(f, "voice_language = %s\n",
+            g_language_codes[g_settings.voice_language > LANG_AUTO && g_settings.voice_language < N_LANGUAGES
+                                 ? g_settings.voice_language
+                                 : LANG_AUTO]);
     fprintf(f, "aspect_asked = %d\n", g_settings.aspect_asked);
     fprintf(f, "menu_tip_seen = %d\n", g_settings.menu_tip_seen);
     fprintf(f, "mods_off = %s\n", g_settings.mods_off);
