@@ -92,7 +92,7 @@ bool lan_address(char *out, size_t cap) {
     Uint64 now = SDL_GetTicks();
     if (!fresh || now - at > 3000) {
         fresh = true, at = now, have = false, cached[0] = 0;
-#if defined(__ANDROID__) || defined(__linux__)
+#if defined(__ANDROID__) || defined(__linux__) || defined(__APPLE__)
         struct ifaddrs *list = NULL;
         if (getifaddrs(&list) == 0) {
             int best = 0;
@@ -102,6 +102,16 @@ bool lan_address(char *out, size_t cap) {
                 int score = 1;
                 if (!strncmp(a->ifa_name, "wlan", 4) || !strncmp(a->ifa_name, "swlan", 5) || !strncmp(a->ifa_name, "ap", 2)) score += 4;
                 if (strstr(a->ifa_name, "rmnet") || strstr(a->ifa_name, "ccmni")) score -= 1;  // (the mobile network)
+#if defined(__APPLE__)
+                // (Apple: en0/en1 are the Wi-Fi/Ethernet LAN interfaces; awdl0/llw0 are AirDrop/AirPlay p2p links,
+                // utun* are VPN tunnels (Tailscale lands there: keep as a fallback, never preferred over en*);
+                // pdp_ip* is iOS cellular, reachable from nobody outside.)
+                if (strstr(a->ifa_name, "awdl") || strstr(a->ifa_name, "llw")) continue;
+                if (!strncmp(a->ifa_name, "en", 2)) score += 4;
+                if (!strncmp(a->ifa_name, "utun", 4)) score -= 1;
+                if (!strncmp(a->ifa_name, "pdp", 3)) score -= 1;
+                if ((ip >> 16) == 0xA9FE) score -= 2;  // (169.254 link-local)
+#endif
                 if ((ip >> 24) == 10 || (ip >> 16) == 0xC0A8 || (ip >> 20) == 0xAC1) score += 2;  // (private ranges)
                 if (score > best) {
                     best = score;

@@ -364,6 +364,7 @@ BOTWRecompMobile/
 
 ### 当前接力指针
 - **当前阶段**：M1c-1 性能优化第一轮落地 — **6 项 Metal GPU/CPU 优化 + 1 帧 `sync_lag` 已合入；主世界初始台地阴影目视验收通过；`MTL_DEBUG_LAYER=1` 0 报错**（未 commit/push）
+- **Co-op 联机（Apple）已补齐菜单链路**（`2026-12-09`）：`lan_address()` 覆盖 `__APPLE__`（`en*` 优先、过滤 `awdl*`/`llw*`、`utun*`/`pdp*` 降权、169.254 降权），房主房间地址与「Copy invite link」在 macOS/iOS 不再恒失效；iOS 编译检查纳入全部 coop 源（17 源通过）。双实例冒烟复验通过（替身/装备/地图星标/共享过场/敌人同步，`sent 8016/received 8015`）。**未完成**：iOS app 可执行文件构建目标（M2b，`make PLATFORM=ios` 尚不存在）与 iPhone 真机 Co-op 验收（M2c-1）；语音继续仅 Android（`BOTW_VOICE_CHAT=0`）。
 - **背靠背实测进展（主世界初始台地，frame 950–1050 稳态）**：
   - **720p（`--hidden` 0.8×）**：优化前 `perf_head_base.log` **40.1 fps**（`waits fence 157ms/80`）→ 优化后 `perf_opt2_noaa.log` **46.5 fps**（峰值 **59.0 fps**，`waits fence 0ms/0`，**+16.0%**）。
   - **2560×1440（`LARECOMP_WINDOW=2560x1440`）**：全关优化 `ab_1440_old.log` **31.2 fps**（`waits fence 198ms/63`）→ 全开优化 `ab_1440_new.log` **31.8–36.1 fps**（`waits fence 0ms/0`，GPU 100% 满载）→ 配合 `LARECOMP_SCALE=1 LARECOMP_AA=off LARECOMP_OPT_RGBA8=1`（`ab_1440_1x_mfx.log`）达 **40.2 fps**（峰值 **49.9 fps**，显存 `1199→697 MB`，总内存 `4014→3190 MB`）。
@@ -395,7 +396,7 @@ BOTWRecompMobile/
   - [x] `M2a-3` 已新增 `apple/deps/build_deps_ios.sh`（SDL3 3.4.18 静态 + iOS 27 方向补丁 + 动态 LGPL FFmpeg，`minos 16.4`）、`apple/ios/build_ios.sh`（`gen.py --simd asm --dyn-base` → `BOTWGame.framework`，含 `SKIP_GEN=1` 测试路径）、`apple/ios/bundle_ios.sh`（`.app`/`.ipa`、`Frameworks/BOTWGame.framework`、动态 `libav*.framework`、`@rpath` 重映射、TEAM_ID/PROFILE/ad-hoc/SKELETON 签名、devicectl）；`tools/test_ios_packaging.sh` 通过
   - [~] `M2b-1` **双轨与内存警告已完成**：`runtime/nvn/metal/bc_fallback.h`（BC1/BC3/BC5U→ASTC 4×4，BC5U 的 LA 采样 swizzle，BC2/4/5/6/7 的 bcdec 解码）、`metal.m` 的 `supportsBCTextureCompression`/`LARECOMP_NO_BC` 选择与 ASTC 上传、`renderer.m` 的 block-grid `BcShadow`（BC 渲染目标回读解码）、`SDL_EVENT_LOW_MEMORY` 的 snapshot 回收；`tools/test_bc_fallback.sh`、`tools/test_metal_bc_upload.sh` 通过。**未完成**：6 GB `maxBufferLength` 分块（guest 地址即 shader buffer offset，单 no-copy 堆缓冲是当前契约；已加启动警告，需真机测量后决定缩小报告堆或分块）
   - [ ] `M2b-2` 解锁 `PLAT_TOUCH` 启用 BOTW `touch_controls.mm`、`CoreHaptics`、`AVAudioSession`、`CADisplayLink` 与灵动岛安全区
-  - [ ] `M2c-1` 8 GB / 6 GB iPhone 真机 30+ 分钟压测、免复制 16 GB `romfs` 与三端 Co-op 联机同步验收
+  - [ ] `M2c-1` 8 GB / 6 GB iPhone 真机 30+ 分钟压测、免复制 16 GB `romfs` 与三端 Co-op 联机同步验收（Co-op 源已在 iOS 编译检查内、entitlements 多播与 `NSLocalNetworkUsageDescription` 已就绪；待 M2b 的 iOS app 构建目标落地后真机验证）
 
 ### 接力日志
 - **`2026-12-07 19:05` | M1c-1：Metal 后端第一轮 FPS 优化（GPU 清屏/D16 阴影 + CPU UBO 零拷贝/状态去重 + `sync_lag`）**
@@ -1114,3 +1115,18 @@ BOTWRecompMobile/
     - 全新 macOS 默认配置（`1x + MetalFX + AA=off`）：稳态锁定 **60.0 fps max 18ms**（`waits fence 0ms/0`，`lag_fresh_{900..1080}.png` 4/4 完全干净）；
     - 重压配置（`match + SMAA`）：`lag_match_{880..1090}.png` **8/8 全部干净**（0 紫红、0 竖直白条、0 HUD 损坏、0 `pipeline failed`，31.7–34.3 fps）；
     - 无环境变量直跑（`final_def.png`）与 `MTL_DEBUG_LAYER=1`（`final_dbg.png`）：画面纯净、**0 条 Metal API 校验错误**；全部 5 项单测（`test_apple_compile`/`test_msl_paths`/`test_rqueue`/`test_bc_fallback`/`test_linear_wb`）及 `git diff --check` 全部通过。
+- **`2026-12-09` | Apple 版 Co-op 联机补齐（菜单链路 + iOS 编译覆盖）**
+  - **审计结论**：macOS 双实例 env 直连（`SAVAGEWIND_COOP_PORT`/`_PEER`）已于 12-06 验收（见上文 `2026-12-06` 双实例条目），运行时 `framepace.c` 的 `rt_coop_frame` 钩子、通配符源文件列表、STUN 候选枚举（`coop_stun.inc` 已过滤 `awdl*`/`llw*`）、LAN 信标发现、`ios.entitlements` 多播权限与两端 `NSLocalNetworkUsageDescription` 均已就绪。唯一功能缺口：`runtime/ui/coop_menu.mm` 的 `lan_address()` 仅在 `__ANDROID__`/`__linux__` 下枚举网卡，Apple 上恒返回 false → 房主「Address」显示 Unknown 且「Copy invite link」按钮被禁用（`room_section()` 中 `have` 判定依赖它）。
+  - **改动文件**：
+    - `runtime/ui/coop_menu.mm`：`lan_address()` 守卫扩展到 `__APPLE__`；Apple 网卡评分——`en*`（Wi-Fi/以太网）+4、`utun*`（VPN/Tailscale）与 `pdp*`（iOS 蜂窝）−1、过滤 `awdl*`/`llw*`（AirDrop/AirPlay 点对点）、169.254 链路本地 −2，私有网段 +2 沿用 Android 规则；Android/Linux 行为不变。
+    - `tools/test_ios_compile.sh`：新增 coop C 源（`coop.c`、`coop_net.c`、`coop_session.c`、`coop_save.c`、`coop_overlay.c`）与 UI 源（`coop_menu.mm`、`coop_draw.mm`）的 iPhoneOS SDK 编译检查（INC 补 ImGui 头路径）；语音部分仍由 `coop_net.c` 内 `#ifdef __ANDROID__`（JNI/DTLS/Opus）与 `BOTW_VOICE_CHAT=0` 跳过。
+    - `docs/APPLE-PORT-PLAN.md`：本条日志 + 接力指针 + M2c-1 状态修订。
+  - **验证**：
+    - `tools/test_apple_compile.sh` → OK（71 源，macOS）；`tools/test_ios_compile.sh` → OK（17 源，`arm64-apple-ios16.4`，含 coop 7 源）。
+    - `make -j10 app` → 退出 0，`.app` 签名通过；`nm build/mac15/botwrecomp` 含 `_coop_net_start`/`_rt_coop_frame`/`coop_menu_draw`/`_coop_session_enter`。
+    - 双实例冒烟复验（`build/coop_smoke.sh`，host 47001 / guest 47002、`SAVAGEWIND_COOP_CODE=coop1`、各用 `v190/coop_a|coop_b` 存档与独立 overlay、脚本化输入读档+主机行走，日志 `build/coop-smoke-{host,guest}.log`）：guest 加入为 player 1、房主为 world partner；两端均 `create Dm_CoopLinkE`（`72f04f3db8`/`72f0506960`）+ `Dm_CoopA_Armor_Default_Head` + Slate puppet；地图星标 `mapicon: star placed`；共享过场 `Demo102_0` 双端确认；敌人 `Enemy_Chuchu_Ice_Junior` 已 attached；收尾计数 `sent 8016, received 8015`、双实例约 37 fps。主机日志的 `not the same join code` 来自本机 LAN 地址的发现信标回声（无害噪声，非联机失败）。
+    - `tools/test_coop_net_units.sh`（macOS clang + ASan/UBSan）：`2415 checks, 0 failed`（wire 打包/STUN/NAT 单元）。
+  - **风险 / 未验证**：
+    - 菜单内邀请链接复制路径仅代码审计 + 编译验证，未做 UI 自动化点击验收；`lan_address()` 在真实 Mac 上取到 `en0` 地址需人工开一眼确认。
+    - iOS 仍无 app 可执行文件构建目标（M2b，未在 Makefile 落地），故 iPhone 端 Co-op 只有编译级就绪，运行级验收归 M2c-1；macOS↔Android/PC 互通未在本次复验（协议与 Android 共用同一 `coop_net.c`，12-06 台账已验 Apple 双实例）。
+  - **下一步入口**：性能接力指针第 1–2 项（CB3 Programmable Blending + `0x32` 硬件 Stencil Equal）不变；Co-op 侧待 M2b 的 `PLATFORM=ios` app 目标完成后做 iPhone 真机三端验收。
