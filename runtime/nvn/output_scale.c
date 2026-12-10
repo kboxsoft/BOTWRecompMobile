@@ -43,17 +43,39 @@ static void dyn_update(double now, double gpu_ms) {
 #endif
     g_dyn_dt_sum += dt;
     g_dyn_n++;
-    if (gpu_ms >= 0) { g_dyn_gpu_sum += gpu_ms; g_dyn_gpu_n++; }
+    // The Metal backend sums every completed command buffer's GPU duration, and overlapping buffers
+    // (submitted ahead under sync lag) make that sum exceed the frame interval itself (~1.5x on an
+    // M4 at 60 fps): trusting it drove Dynamic to its floor and never back (2026-12-10). A frame's
+    // GPU work cannot exceed the frame's own length in steady state, so an over-counted sample is
+    // dropped and the window decides by frame time alone (the no-GPU path below: step down while
+    // presents slip, probe up while they hold the pace).
+    if (gpu_ms >= 0 && gpu_ms <= dt * 1.25) { g_dyn_gpu_sum += gpu_ms; g_dyn_gpu_n++; }
     if (g_dyn_n < 30) return;  // decide every ~half second
     double avg_dt = g_dyn_dt_sum / g_dyn_n, avg_gpu = g_dyn_gpu_n ? g_dyn_gpu_sum / g_dyn_gpu_n : -1;
     g_dyn_dt_sum = g_dyn_gpu_sum = 0;
     g_dyn_n = g_dyn_gpu_n = 0;
+    // On Metal the summed GPU time of a saturated-but-holding window sits at ~the frame time itself
+    // (buffers submitted ahead under sync lag keep the GPU busy without slipping a present), so the
+    // predictive 0.87 clause below fires on every window and pins the scale at the floor while the
+    // pace holds (measured 2026-12-10: gpu 16.5 ms against frame 16.7 ms, stepping 0.65 -> 0.50 at a
+    // locked 60 fps, then never raising because the raise clause wants gpu < 0.63x). Such a window
+    // is decided by frame time alone: slow only when presents actually slip, raise on the probe
+    // timing. Windows whose GPU sum is clearly under the frame time keep the GPU clauses, as does
+    // every other backend (Vulkan's per-frame GPU time is a real measurement, not a sum).
+    double avg_gpu_raw = avg_gpu;
+#ifdef __APPLE__
+    bool gpu_saturated = avg_gpu_raw >= 0 && avg_gpu_raw > avg_dt * 0.85;
+    if (gpu_saturated) avg_gpu = -1;
+#else
+    bool gpu_saturated = false;
+#endif
     if (now < g_dyn_cool_until) return;
     double prev = g_dyn;
     // With the GPU's time: slow frames lower the scale only while the GPU is busy most of them - else the CPU holds
     // them, and a smaller image doesn't help (on the POCO 36 ms frames with 25 ms of GPU kept lowering it)
-    bool slow = avg_gpu >= 0 ? avg_gpu > want * 0.87 || (avg_dt > want * 1.08 && avg_gpu > want * 0.7)
-                             : avg_dt > want * 1.04;
+    bool slow = gpu_saturated ? avg_dt > want * 1.08
+                              : avg_gpu >= 0 ? avg_gpu > want * 0.87 || (avg_dt > want * 1.08 && avg_gpu > want * 0.7)
+                                             : avg_dt > want * 1.04;
     if (slow) {
         g_dyn = fmax(0.5, g_dyn - (avg_dt > want * 1.3 ? 0.1 : 0.05));
         g_dyn_good = 0;
@@ -70,7 +92,7 @@ static void dyn_update(double now, double gpu_ms) {
     g_dyn = round(g_dyn * 20) / 20;
     if (g_dyn != prev) {
         g_dyn_cool_until = now + 1.5;
-        LOG("[dynres] %.2f -> %.2f (frame %.1f ms, gpu %.1f ms)\n", prev, g_dyn, avg_dt, avg_gpu);
+        LOG("[dynres] %.2f -> %.2f (frame %.1f ms, gpu %.1f ms)\n", prev, g_dyn, avg_dt, avg_gpu_raw);
     }
 }
 

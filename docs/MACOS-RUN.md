@@ -64,6 +64,137 @@ cd /Volumes/MacOS_External_SSD/BOTWRecompMobile
 LARECOMP_LAUNCHER_AUTOPLAY=1 ./build/mac15/botwrecomp
 ```
 
+## 2.1 画质与帧率（Apple M4 实测，2026-12-10）
+
+从标题画面进游戏要点三次 A：`继续游戏` → 选存档（默认第一条）→ 确认`开始`。
+测试跑可以用脚本一次进主世界，例如第 4 条（大高原）存档：
+
+```sh
+tools/run_macos_game.sh --input "300:A:4,700:DOWN:2,750:DOWN:2,800:DOWN:2,950:A:4,1400:A:4" \
+  --shot 2400 --timeout 240 --log build/bench.log
+```
+
+`--play` 只跳过本 App 的启动器，停在游戏标题画面；上面这条才直接进到主世界。
+（菜单按设计锁 30 fps，标题/存档界面测到的 30 fps 不是主世界帧率。）
+
+主世界稳态实测（窗口 2560×1440 drawable、阴影开、MetalFX 上采样；fps 为日志 2 秒窗口）：
+
+| 配置 | 结果 |
+|---|---|
+| 1x（1600×900）+ SMAA | 58–60 fps |
+| 1x + AA 关 | 60.0 fps（fence 等待 ~0） |
+| 1.125x + AA 关 | 53–59 fps |
+| 1.25x + AA 关 | 45–52 fps |
+| Dynamic（修复后）+ SMAA | 大高原 59–60 fps，内部自动落在约 0.55–0.70×Match（≈1408–1792 宽，随场景浮动）；轻场景自动升到 Match（原生场景分辨率） |
+
+结论：这台机器上固定 1.25x 守不住 60；要「画质更高且守 60」用 **Dynamic**：
+它在重场景自动降到能守住 60 的分辨率、轻场景升回原生，代价是切换分辨率时有短暂卡顿。
+已在 `v190/botwrecompandroid.ini` 把 `resolution` 设为 `dynamic`（保留 `antialias = smaa`）。
+不想要自动切换的话，菜单 `Video > Internal resolution` 改回 `1x` 即可（想锁满帧就同时把
+`Anti-aliasing` 设为 Off）。
+
+已落地的画质/调度修复（`LARECOMP_ANISO=0` 可关掉各向异性下限）：
+
+- 各向异性过滤下限 16x（`runtime/nvn/metal/renderer.m`）：游戏本身给几乎所有采样器设的是
+  1x，地面在斜视角下发糊；Apple GPU 的各向异性几乎免费（16x 与 0x 在同一场景 A/B 均为
+  60.0 fps，GPU 时间差在噪声内）。只抬 `maxAnisotropy`，不动游戏的 LOD min/max，比较
+  （阴影）采样器除外。`LARECOMP_ANISO=<n>` 改下限，0 = 不抬。
+- Dynamic 在 Metal 下的分辨率决策（`runtime/nvn/output_scale.c`）：Metal 后端把每个已完成
+  命令缓冲的 GPU 时长相加来估 GPU 时间，饱和时该和值≈帧时间，原来的预测性降档条件会把它
+  永远压在最低档（0.5）且不再升回；现在这种窗口改看帧时间本身决定升/降档，静止场景能探测
+  回升、帧一滑就降。Android/Vulkan 的判断路径不变。
+
+### 2.1.1 低成本画质四件套（1→3→4→2，2026-12-10 第二轮实测）
+
+先量 GPU 时间：日志新增 `gpuU` = 该 2 秒窗口内已完成命令缓冲（含呈现 CB）GPU 区间的合并
+时间（旧的 `gpu` 是各 CB 时长之和、会重复计算重叠提交，约高估 1.5–2 倍）。1x 基线
+（窗口 1280×720pt = 2560×1440 drawable、`LARECOMP_SCALE=1`、第 4 存档场景静止机位）：
+每帧 GPU 忙时约 11.6 ms（无 AA/锐化/bias）、142 passes、6.5 flushes、fbcopy 11.0 次/帧
+（均值 0.46 MP，合计 5.1 MP/帧，主要是快照剪刀矩形 + 复用已省下大头）。
+
+按顺序落地的四项（都可单独开关做 A/B）：
+
+| 项 | 做法 | 开关 | 实测（1x，同场景同机位） |
+|---|---|---|---|
+| 1 各向异性 | mipmapped 颜色采样器下限 16x（见上） | `LARECOMP_ANISO` | 60.0 fps，与 0x 无差别 |
+| 3 SMAA 前置 | SMAA 从呈现路径（输出尺寸 2560×1440）移到场景 MetalFX 之前（内部分辨率 1600×900）；场景已上采样时呈现路径跳过重复 SMAA | 菜单 Anti-aliasing SMAA；`LARECOMP_AA=off` 关；`LARECOMP_SMAA_SCENE=0` 回旧行为 | 场景 SMAA+CAS+bias 合计 gpuU 12.7 ms/帧，比旧呈现 SMAA（13.5 ms/帧）还低；全关 11.6 ms/帧。三者都锁 60.0 fps、最长帧 18 ms |
+| 4 RCAS 锐化 | MetalFX 空间缩放后加 FSR1 RCAS（移植自 Vulkan 的 `rcas.frag`），场景与呈现两条缩放路径都加、同一帧只加一次 | `LARECOMP_NO_CAS=1` 关；`LARECOMP_CAS_STOPS=<f>` 改强度（默认 0.2 stops = exp2(−0.2)，与 Vulkan 一致；0 最强） | 含在 3 的合计里（<0.3 ms 量级） |
+| 2 LOD bias | Metal 采样器没有 lodBias（Vulkan 用 `mipLodBias` 传游戏值，这里被丢弃）。改为着色器翻译时给隐式片段 `sample()` 加 `bias(rscale[slot].z)`，渲染器按绘制填：guest bias + 上采样偏移；显式 TEX bias 同样加偏移（`rscale[slot].w`）。上采样偏移只作用于写入场景 RT 的 pass，自动算 `−log2(显示行数/内部行数)`（1x@1440p = −0.68，Match = 0），钳在 [−0.85, 0] | `LARECOMP_NO_LOD_BIAS=1` 全关（翻译期）；`LARECOMP_LOD_BIAS_OFFSET=<f>` 覆盖自动偏移（草地闪烁时往回收，如 −0.3） | 世界阶段 154/177 个 FS、541 处采样带 bias，无编译失败；guest bias 本身只有 3 个采样器非零（−1），主要收益是上采样负偏移。显式 TEX bias 路径本场景未触发（代码与既有显式 bias 同形） |
+
+A/B 截图（同机位）：`build/shot_new2_default.png`（四件套全开）对
+`build/shot_new2_legacy.png`（`LARECOMP_SMAA_SCENE=0 LARECOMP_NO_CAS=1 LARECOMP_NO_LOD_BIAS=1`）：
+约 12% 像素差 >8/255，栅栏与地毯纹理更锐，未见损坏或闪烁（静止机位；草地闪烁风险需户外
+机位另行验证，回调方式见上表）。
+
+Dynamic 已在 Metal 下验证：日志出现 `1.00 -> 0.95 -> 0.85 -> 0.80 -> 0.85 -> 0.80` 的升降档，
+稳态约 0.80×Match（内部约 2048×1152）守 60.0 fps，fbcopy 11 次/帧、0.76 MP 均值（8.4 MP/帧）。
+
+反馈拷贝（`LARECOMP_LOG_FEEDBACK=1` 看明细）现状：快照复用 + 剪刀矩形已在省大头
+（1x 时 5.1 MP/帧，远低于早期「全屏拷贝」估算）。剩余拷贝的失效原因：compute 全量失效、
+barrier 时 flush 工作区脏标记、深度全尺寸（1600×900，vertex 阶段采样深度、约占拷贝数 1/3）。
+再进一步的路线（未落地）：片段同像素采样改 Apple framebuffer fetch（tile 内存直读，
+省拷贝与 pass 中断）；vertex 采样深度且该 draw 不写深度时，用「无附件 pass」替代拷贝
+（需按 RT 配置拆管线）。在那之前，固定分辨率提不上去的主因是像素量本身而非 fbcopy。
+
+### 2.1.2 户外隔离 A/B、Match 实测与 fbcopy 优化（2026-12-10 第二阶段）
+
+户外场景：存档槽 5（大高原斜坡）——脚本输入在原命令基础上把选档的 `DOWN:2` 重复 5 次
+（700/750/800/850/900）即进户外。稳态（shot 3200）：180 passes/帧、7.8 flushes/帧、
+fbcopy 16.0 次/帧 ×0.77 MP = 12.3 MP/帧、gpuU 约 15.6 ms/帧（仍锁 60.0，但比神庙的
+12.7 ms/帧紧得多）；户外帧率噪声（流式加载、fence 等待）约 ±1 ms。
+
+隔离开关（同场景同机位）：
+
+- 各向异性：远景石板路（斜视角地面）在 16x 下砖纹清晰、`LARECOMP_ANISO=0` 时发糊
+  （`build/out_crops_far.png` 上下对照）；近景斜坡本身接近正对镜头，差异不明显。
+- CAS：斜坡 crop 梯度能量 base 13.36 vs `LARECOMP_NO_CAS=1` 10.70（+25% 锐度能量）。
+- LOD bias 偏移：`LARECOMP_LOD_BIAS_OFFSET=0/-0.3/-0.68` 各跑一轮带 RSTICK 运镜的连续帧
+  （每 4 帧存一张，`LARECOMP_SCREENSHOT_EVERY`；注意它与 `--shot` 的退出钩子冲突，
+  要用脚本内 `shot:` 标记 + `--timeout` 收尾）。运镜期间的帧间差/梯度归一化：0 档 3.26、
+  −0.3 档 3.13、−0.68 档 3.09——该代理指标下看不出 −0.68 的额外闪烁（运镜期流式加载卡顿
+  让绝对差不可比）。静态锐度三档接近（梯度能量 13.1/12.7/13.1，远景另有云影漂移噪声）。
+  结论：保持自动偏移（1x@1440p ≈ −0.68），户外静态机位未见闪烁代价；草地近景闪烁仍需
+  户外长时间运镜另行确认。
+
+Match（1.6x，户外，`LARECOMP_SCALE=1.6`）实测（不是外推）：约 35.7 fps、gpuU 28.0 ms/帧
+（饱和、完全 GPU bound）、fbcopy 15.8 次/帧 ×1.97 MP = 31.1 MP/帧、180 passes/帧。
+拷贝构成（`LARECOMP_LOG_FEEDBACK=1` 抽样）：320×180 guest 小图约 38%、1600×900 guest 的
+MRT 颜色（rt-change/barrier 失效）约 37%、深度（stage0、compute 失效）约 13%、800×450 约 12%。
+
+已落地的两项 fbcopy 优化：
+
+1. **深度绕行 pass**（`LARECOMP_FB_DEPTH_DETOUR=0` 关）：vertex 采样深度、depth test/write
+   关闭、无 stencil、FS 不写深度、非 soft-depth 的 draw（地形高度取样那类，fs 12830618），
+   不再拷贝深度快照，而是结束当前 pass（深度落盘可采样）后以「无深度附件」的 pass 直接
+   采样活深度纹理，draw 结束恢复 `st.rt`（含全部退出点）。日志新增 `fbdet` 计数。
+   户外 1x 隔离 A/B：fbcopy 12.3 → 9.3 MP/帧（−25%，深度拷贝归零，约 1.9 次/帧改走绕行），
+   passes 数不变（绕行的 pass 中断与拷贝的中断相同），gpuU 在户外噪声内（14.9–15.5 → 16.0–16.6）。
+2. **compute 快照失效收窄**（`LARECOMP_COMPUTE_SNAP_NARROW=0` 关）：翻译器没有纹理图像写，
+   compute 只能经 STG 改 guest 内存；原实现无条件全量失效。现改为：无 STG 的 dispatch
+   不失效；有 STG 时只失效 guest 范围与本次 ssbo/ubuf 绑定范围交叠的快照，深度序数同步条件化。
+   户外稳态下深度拷贝随后改由 guest 的 clear-depth 触发，稳态计数无变化（收益主要在运镜流式期）。
+
+两项合计在 Match：35.7 → 38.3 fps（+7%），gpuU 28.0 → 26.1 ms/帧，fbcopy 31.1 → 24.1 MP/帧，
+截图无地形/贴图损坏。剩余大头（MRT 颜色拷贝）需要 framebuffer fetch 或无附件 pass 拆分
+（片段同像素读在格式/坐标上成立才行），按 pass 中断的 tile 存取成本估算，优先级低于时域上采样。
+
+**MetalFX 时域上采样：GO（立项做 spike）/ NO-GO（直接上生产）**。本机探针（MetalFX 框架、
+Apple M4）：`supportsDevice=1`，缩放器以 RGBA8/RGBA16Float 输入 + Depth32Float 深度 +
+RG16Float 运动纹理可成功创建，支持放大倍数 1.0–3.0（含 0.75x 渲染时所需的 1.33 倍）。
+我们手里已有的：场景深度每帧可用（0x34 → Depth32Float，含 R32Float 快照先例）、
+UBO 逐 draw 快照进 ring 的补丁点（`bind_cbufs`/`up_patch_buf` 先例）、场景缩放输入点
+（`renderer_metalfx_scene`）。缺的、也是主要风险：
+(1) 运动矢量要自合成——guest 着色器不输出 MV、翻译器无 MV 路径，需用深度 + 前/后帧 VP
+矩阵在 compute 里反投影生成；
+(2) VP 矩阵在各场景 VS 的 guest UBO 中的偏移尚未定位（现有代码只按值模式找分辨率常量，
+没有任何矩阵定位逻辑）——这是整条链上唯一未验证的硬骨头，抖动注入（改投影矩阵）也依赖它；
+(3) reactive mask（API 支持，macOS 14.4+；需为草、水、粒子生成，近似做法是在 MV compute 里
+用重投影色差阈值合成）；
+(4) 历史失效管理（切场景/分辨率变化/传送时重置，缩放器内部历史需配合帧号判断）。
+预估：spike（UBO dump + VP 关联定位、MV compute、环境开关后在 0.75x 接入）约 1–2 周，
+做到画质可用并调参另需 2–3 周。建议第一步先做 VP 定位：用已知运镜（脚本 RSTICK）dump
+主场景 VS 的 UBO，找与深度重投影误差最小的 16 浮点矩阵候选。
+
 脚本选项：
 
 | 选项 | 作用 |
@@ -166,7 +297,7 @@ LARECOMP_DATA_ROOT="$HOME/Library/Application Support/com.mamcjr.botwrecompandro
 | `was built for another version` | `botwgame.dylib.id` 与 app 的 `GAMELIB_ID` 不一致；重新 `apple/macos/build_gamelib.sh` 并复制 `.id` |
 | 启动器显示 `The game code needs building` | `v190/extracted/botwgame.dylib(.id)` 缺失或 id 不匹配 |
 | 启动后黑屏几秒 | 开场/着色器编译/加载中；用 `--shot` 抓后段帧，或看 `v190/botwrecomp.log` |
-| 帧率只有 7–30 fps | 当前 Metal 后端的 feedback 快照拷贝偏多，仍在优化；不是素材问题 |
+| 帧率低 / 想更高画质 | 见 §2.1 的实测表：固定 1.25x 在 M4 上只有 45–52 fps；用 `resolution = dynamic` 守 60，或 `1x` + 关闭 SMAA 锁满帧 |
 | 修改了 `runtime/nvn/metal/*` | 只需 `make app`，不必重新生成游戏代码 |
 
 ## 6. 当前验证边界

@@ -38,8 +38,37 @@ static NSMutableDictionary<NSString *, id> *cache;
 static uint64_t stat_wait_by[3], stat_wait_n[3];
 static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wait_ns, stat_flushes, stat_feedback_copies;
 static uint64_t stat_feedback_px;  // pixels copied for feedback snapshots (the average size says whether a pass break is 14 MB or 64 KB)
+static uint64_t stat_fb_detour;   // feedback depth reads served by the attachment-free detour pass (no blit)
 static double stat_gpu_s;
 uint64_t g_gpu_total_ns;  // GPU time of all completed command buffers (dynamic resolution: output_scale.c)
+// Union of completed renderer command buffers' [GPUStart, GPUEnd] intervals this stats window: the summed
+// durations above double-count buffers the queue ran overlapping (submitted ahead under sync lag), so at a
+// locked 60 fps the sum reads ~2x the frame time; the merged union is the GPU's actual busy time.
+#define GPU_IV_MAX 8192
+static double gpu_iv[GPU_IV_MAX][2];
+static int gpu_iv_n;
+static int gpu_iv_cmp(const void *a, const void *b) { double x = ((const double *)a)[0] - ((const double *)b)[0]; return x < 0 ? -1 : x > 0; }
+// Record one completed command buffer's GPU interval (renderer_submit's buffers and, from metal.m, the
+// present buffer: SMAA + MetalFX + present draw run there, and excluding them understated their cost).
+void renderer_note_gpu_interval(double t0, double t1) {
+    stat_gpu_s += t1 - t0;
+    int iv = __atomic_fetch_add(&gpu_iv_n, 1, __ATOMIC_RELAXED);
+    if (iv < GPU_IV_MAX && t1 > t0) { gpu_iv[iv][0] = t0; gpu_iv[iv][1] = t1; }
+}
+static double gpu_union_s(void) {
+    int n = gpu_iv_n;
+    if (n > GPU_IV_MAX) n = GPU_IV_MAX;
+    if (n <= 0) return 0;
+    static double iv[GPU_IV_MAX][2];
+    memcpy(iv, gpu_iv, sizeof(double) * 2 * (size_t)n);
+    qsort(iv, (size_t)n, sizeof iv[0], gpu_iv_cmp);
+    double total = 0, cs = iv[0][0], ce = iv[0][1];
+    for (int i = 1; i < n; i++) {
+        if (iv[i][0] > ce) { total += ce - cs; cs = iv[i][0]; ce = iv[i][1]; }
+        else if (iv[i][1] > ce) ce = iv[i][1];
+    }
+    return total + (ce - cs);
+}
 // (forward: texture-lifetime cleanup and stats, defined further down)
 static int g_views_live;
 static uint32_t g_pass_written;  // attachments the current pass has written (renderer.m begin_pass/resolve_feedback)
@@ -126,10 +155,13 @@ const char *renderer_stats(void) {
     struct task_vm_info vmi;
     mach_msg_type_number_t vn = TASK_VM_INFO_COUNT;
     uint64_t foot = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmi, &vn) == KERN_SUCCESS ? vmi.phys_footprint : 0;
-    snprintf(stats_text, sizeof stats_text, "%llu draws, %llu skipped, %llu passes, %llu dispatches, %llu flushes, gpu %.0fms, wait %.0fms, compile %d/%.0fms, fbcopy %llu (%.2f MP avg) | tex %d (%.0f MB) views %d snaps %lu mem %.0f MB | waits fence %.0fms/%llu flush %.0fms/%llu all %.0fms/%llu", stat_draws, stat_skipped,
-             stat_passes, stat_dispatches, stat_flushes, stat_gpu_s * 1000.0, (double)stat_wait_ns / 1e6 * 125.0 / 3.0, stat_compiles, stat_compile_ms, stat_feedback_copies,
-             stat_feedback_copies ? (double)stat_feedback_px / (double)stat_feedback_copies / 1e6 : 0.0, g_tex_live, g_tex_live_bytes / 1048576.0, g_views_live, (unsigned long)(g_snap_copies ? g_snap_copies.count : 0), foot / 1048576.0, stat_wait_by[0] / 24e3, (unsigned long long)stat_wait_n[0], stat_wait_by[1] / 24e3, (unsigned long long)stat_wait_n[1], stat_wait_by[2] / 24e3, (unsigned long long)stat_wait_n[2]);
+    double gpu_union = gpu_union_s() * 1000.0;
+    gpu_iv_n = 0;
+    snprintf(stats_text, sizeof stats_text, "%llu draws, %llu skipped, %llu passes, %llu dispatches, %llu flushes, gpu %.0fms gpuU %.0fms, wait %.0fms, compile %d/%.0fms, fbcopy %llu (%.2f MP avg) fbdet %llu | tex %d (%.0f MB) views %d snaps %lu mem %.0f MB | waits fence %.0fms/%llu flush %.0fms/%llu all %.0fms/%llu", stat_draws, stat_skipped,
+             stat_passes, stat_dispatches, stat_flushes, stat_gpu_s * 1000.0, gpu_union, (double)stat_wait_ns / 1e6 * 125.0 / 3.0, stat_compiles, stat_compile_ms, stat_feedback_copies,
+             stat_feedback_copies ? (double)stat_feedback_px / (double)stat_feedback_copies / 1e6 : 0.0, stat_fb_detour, g_tex_live, g_tex_live_bytes / 1048576.0, g_views_live, (unsigned long)(g_snap_copies ? g_snap_copies.count : 0), foot / 1048576.0, stat_wait_by[0] / 24e3, (unsigned long long)stat_wait_n[0], stat_wait_by[1] / 24e3, (unsigned long long)stat_wait_n[1], stat_wait_by[2] / 24e3, (unsigned long long)stat_wait_n[2]);
     stat_compiles = 0;
+    stat_fb_detour = 0;
     stat_feedback_copies = 0;
     stat_feedback_px = 0;
     stat_compile_ms = 0;
@@ -180,9 +212,29 @@ bool renderer_texture_presented(NvnTexture *t);
 // the stretched wide mapping. vp_* is the mapping for the current draw: physical = guest * s + off.
 static float vp_sx = 1, vp_sy = 1, vp_ox = 0, vp_oy = 0;
 static float tex_sc[2][64][2];          // per bound texture slot: allocation scale (for shaders' texel math)
+static float tex_bias[2][64];           // per bound texture slot: the guest sampler's lod_bias (0: none/default sampler)
+// LOD bias (item: restore guest bias + compensate the internal->display upscale). Metal samplers have no
+// lodBias (Vulkan's mipLodBias carries the guest's), so translated fragment shaders add bias(rscale[i].z)
+// to implicit samples, rscale[i].z = guest bias + upscale offset, rscale[i].w = the offset alone (added to
+// explicit TEX bias). The offset is -log2(display/internal scene lines) for scene passes only: at 1x on a
+// 1440p window the ratio is 1.6, i.e. -0.68. LARECOMP_LOD_BIAS_OFFSET=<f> overrides it (scene passes);
+// LARECOMP_NO_LOD_BIAS=1 turns the shader-side bias() off entirely (translator).
+static float g_display_ratio = 1.0f;    // drawable lines / internal scene lines (set per present by metal.m)
+void renderer_set_display_ratio(float r) { if (r > 0.25f && r < 8.0f) g_display_ratio = r; }
+static float lod_upscale_offset(void) {
+    static int init;
+    static float env_off;
+    static bool env_set;
+    if (!init) { init = 1; const char *e = getenv("LARECOMP_LOD_BIAS_OFFSET"); env_set = e != NULL; env_off = e ? (float)atof(e) : 0.0f; }
+    if (env_set) return env_off;
+    if (g_display_ratio <= 1.0f) return 0.0f;
+    float o = -log2f(g_display_ratio);
+    return o < -0.85f ? -0.85f : o;
+}
 // The scene composite's MetalFX output (scene_upscale_draw below; declared here for bind_textures).
 static NvnTexture *scene_up_tex;
 static id<MTLTexture> scene_up_img;
+static uint64_t scene_up_frame;  // frame in which scene_up_img was last set (present-time latch, below)
 static float scene_up_sx = 1, scene_up_sy = 1;
 static int scene_up_out_gw, scene_up_out_gh;  // RS_OUT guest size tagged with out-sc
 static uint32_t scene_up_bound_mask;  // frag slots that actually sampled scene_up_img this draw
@@ -1010,7 +1062,7 @@ void renderer_submit(void) {
         id<MTLCommandBuffer> c = cmdbuf;
         cmdbuf = nil;
         [c addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            stat_gpu_s += done.GPUEndTime - done.GPUStartTime;
+            renderer_note_gpu_interval(done.GPUStartTime, done.GPUEndTime);
             __atomic_add_fetch(&g_gpu_total_ns, (uint64_t)((done.GPUEndTime - done.GPUStartTime) * 1e9), __ATOMIC_RELAXED);
             if (done.error) LOG("[metal] command buffer error: %s\n", done.error.localizedDescription.UTF8String);
         }];
@@ -2453,6 +2505,14 @@ static id<MTLSamplerState> sampler_for(NvnSamplerDesc *d) {
     sd.lodMinClamp = d->lod_min;
     sd.lodMaxClamp = d->lod_max > 1000 ? FLT_MAX : d->lod_max;
     if (d->max_aniso > 1) sd.maxAnisotropy = (NSUInteger)fminf(d->max_aniso, 16);
+    // BOTW asks for 1x anisotropy nearly everywhere, so terrain at grazing angles blurs and shimmers.
+    // Apple GPUs filter anisotropically almost for free (16x measured ~0 fps on an M4, 2026-12-10),
+    // so floor mipmapped colour samplers at 16x; the guest's LOD clamps stay untouched, and shadow
+    // (compare) samplers keep the guest's value. LARECOMP_ANISO=<n> sets the floor (0: the guest's).
+    static int aniso_floor = -1;
+    if (aniso_floor < 0) { const char *e = getenv("LARECOMP_ANISO"); aniso_floor = e ? atoi(e) : 16; }
+    if (mf > 1 && !d->compare_mode && aniso_floor > 0)
+        sd.maxAnisotropy = MAX((NSUInteger)sd.maxAnisotropy, (NSUInteger)MIN(aniso_floor, 16));
     if (d->lod_bias != 0 && getenv("LARECOMP_LOG_BIAS"))
         LOG("[sampler] lod bias %g (min filter %u, aniso %g)\n", d->lod_bias, mf, d->max_aniso);
     static float lodmin = -1;  // LARECOMP_LOD_MIN=<n>: skip the n sharpest mips everywhere (aliasing experiments)
@@ -2674,7 +2734,27 @@ static bool sample_overlaps_attachment(int stage, ShaderTexture *st_, NvnTexture
     return false;
 }
 
-static void resolve_feedback(Prog *pr) {
+// Depth detour pass (feedback without the snapshot blit): a draw whose vertex shader samples the pass's
+// depth attachment while depth test/write are off (BOTW's terrain-height fetch, fs 12830618: ds 0/0) can
+// render in a pass that simply omits the depth attachment: end the current pass (depth stores, becoming
+// sampleable), clear st.rt.depth for this draw only, sample the live depth texture, restore after the draw.
+// Saves the scissored depth blit (and its reload) on every such draw; costs the pass break the blit already
+// forced. LARECOMP_FB_DEPTH_DETOUR=0 keeps the snapshot copy for every draw.
+static RtState fb_detour_saved_rt;
+static bool fb_detour_active;
+static void fb_detour_restore(void) {
+    if (!fb_detour_active) return;
+    st.rt = fb_detour_saved_rt;
+    st.rt_dirty = true;
+    fb_detour_active = false;
+}
+
+static void resolve_feedback(Prog *pr, bool soft_depth) {
+    if (fb_detour_active) {  // (leaked past a draw exit: restore rather than lose the guest's RT set)
+        static int warned;
+        if (warned++ < 4) LOG("[feedback] detour state leaked past draw end, restoring\n");
+        fb_detour_restore();
+    }
     nfeedback = 0;
     static int off = -1;
     if (off < 0) off = getenv("LARECOMP_NO_FEEDBACK") != NULL;
@@ -2727,6 +2807,26 @@ static void resolve_feedback(Prog *pr) {
                 feedback_tex[nfeedback] = t;
                 feedback_copy[nfeedback++] = copies[key];
                 continue;
+            }
+            // Depth detour (see fb_detour_saved_rt above): replace this copy with an attachment-free pass.
+            {
+                static int detour_on = -1;
+                if (detour_on < 0) { const char *e = getenv("LARECOMP_FB_DEPTH_DETOUR"); detour_on = !(e && !strcmp(e, "0")); }
+                if (detour_on && !fb_detour_active && t == st.rt.depth && sg == 0 && !soft_depth && !st.ds[0] && !st.ds[1] &&
+                    pr->fi && !pr->fi->writes_depth && !renderer_format_has_stencil(t->format)) {
+                    end_pass();  // store the pass: the depth texture is now complete and sampleable live
+                    fb_detour_saved_rt = st.rt;
+                    st.rt.depth = NULL;
+                    st.rt.has_dview = 0;
+                    st.rt_dirty = true;
+                    fb_detour_active = true;
+                    stat_fb_detour++;
+                    static int nlog;
+                    if (getenv("LARECOMP_LOG_FEEDBACK") && nlog++ < 12)
+                        LOG("[feedback] depth detour (no copy) fs %016llx %ux%u fmt %#x\n", (unsigned long long)g_cur_fs_hash,
+                            t->width, t->height, t->format);
+                    continue;
+                }
             }
             stat_feedback_copies++;
             static int logfb = -1;
@@ -2794,7 +2894,8 @@ static void bind_textures(int stage, ShaderInfo *si) {
         id<MTLSamplerState> smp = nil;
         uint32_t tic = h & 0xFFFFF, tsc = (uint32_t)(h >> 20) & 0xFFF;
         tex_sc[stage][i][0] = tex_sc[stage][i][1] = 1;
-        if (i < 64) tex_wh[stage][i][0] = tex_wh[stage][i][1] = 0;
+        float guest_bias = 0.0f;
+        if (i < 64) { tex_wh[stage][i][0] = tex_wh[stage][i][1] = 0; tex_bias[stage][i] = 0; }
         if (h && st.tpool && tic < (uint32_t)st.tpool->count) {
             NvnTexEntry *e = &((NvnTexEntry *)st.tpool->entries)[tic];
             if (e->tex) tex = sampled_texture(e->tex, &e->view, e->has_view, st_->type);
@@ -2863,7 +2964,11 @@ static void bind_textures(int stage, ShaderInfo *si) {
                     e->tex->height, e->tex->format, e->tex->addr, total, nz, renderer_is_gpu_owned(e->tex));
             }
         }
-        if (h && st.spool && tsc < (uint32_t)st.spool->count) smp = sampler_for(&((NvnSamplerDesc *)st.spool->entries)[tsc]);
+        if (h && st.spool && tsc < (uint32_t)st.spool->count) {
+            NvnSamplerDesc *sdsc = &((NvnSamplerDesc *)st.spool->entries)[tsc];
+            smp = sampler_for(sdsc);
+            if (!sdsc->compare_mode) guest_bias = sdsc->lod_bias;
+        }
         if (!tex) tex = dummy_texture(st_->type);
         if (!smp) smp = default_sampler();
         if (stage == 1 && i < 64 && tex_wh[1][i][0] && st.rt.ncolor && st.rt.color[0] && !st_->shadow) {
@@ -2876,8 +2981,10 @@ static void bind_textures(int stage, ShaderInfo *si) {
             bool half_of_rt = rw >= 640 && tw * 2 + 8 >= rw && tw * 2 <= rw + 8 && th * 2 + 8 >= rh && th * 2 <= rh + 8;
             // Known guest light-buffer sizes even when RT is full scene (640x360 of 1600, etc.)
             bool known_light = (tw == 640 && th == 360) || (tw == 800 && th == 450) || (tw == 320 && th == 180);
-            if (half_lin && (half_of_rt || known_light) && !renderer_format_is_depth(fmt))
+            if (half_lin && (half_of_rt || known_light) && !renderer_format_is_depth(fmt)) {
                 smp = default_sampler();
+                guest_bias = 0;  // (the stand-in sampler carries no guest lod bias)
+            }
             // One-shot dump of half-res light when sampled (content-side block check).
             static int dump_samp = -1, nsamp;
             if (dump_samp < 0) dump_samp = getenv("LARECOMP_DUMP_LIGHT") != NULL;
@@ -2906,6 +3013,7 @@ static void bind_textures(int stage, ShaderInfo *si) {
             snprintf(path, sizeof path, "build/dtex_%03d_%d_a.png", dn - 1, i);
             renderer_save_texture_alpha(tex, path);
         }
+        if (i < 64) tex_bias[stage][i] = guest_bias;
         enc_set_tex(enc, stage, tex, i);
         smp = smp ? smp : default_sampler();
         if (si->ntex <= MSL_MAX_SAMPLERS) {  // one sampler slot per texture
@@ -3184,12 +3292,48 @@ static CsProg *compute_program(NvnProgram *p) {
     return cp;
 }
 
+// Compute feedback-snapshot invalidation, narrowed: a dispatch used to invalidate every snapshot (and bump
+// the depth-write sequence), so the next depth-sampling draw re-copied the full depth texture even when the
+// compute pass only rewrote terrain heightmaps. The translator emits no texture image stores, so a compute
+// shader can only change snapshot sources through STG into guest memory, and its writable ranges are the
+// ssbo/ubuf binds the driver table is built from (dispatch_compute below). Invalidate only snapshots whose
+// guest range overlaps those; no STG at all -> nothing to invalidate. LARECOMP_COMPUTE_SNAP_NARROW=0
+// restores the invalidate-everything behaviour. Returns whether a depth snapshot was invalidated.
+static bool compute_snap_invalidate(void) {
+    bool depth_touched = false;
+    snap_reason = "compute-range";
+    for (int i = 0; i < 8; i++) {
+        NvnTexture *t = snap_ok[i] ? snap_tex[i] : NULL;
+        if (!t) continue;
+        uint64_t a0 = t->addr, a1 = a0 + tegra_total_size(&t->layout);
+        bool ov = !a0;  // (unknown guest range: stay conservative)
+        for (int k = 0; k < 16 && !ov; k++) {
+            const Range *rs[2] = {&st.sbuf[5][k], &st.ubuf[5][k]};
+            for (int j = 0; j < 2 && !ov; j++)
+                if (rs[j]->addr && rs[j]->size && a0 < rs[j]->addr + rs[j]->size && rs[j]->addr < a1) ov = true;
+        }
+        if (ov) {
+            snapshots_invalidate(t);
+            if (renderer_format_is_depth(t->format)) depth_touched = true;
+        }
+    }
+    return depth_touched;
+}
+
 static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
-    snap_reason = "compute"; snapshots_invalidate(NULL);
-    g_depth_write_seq++;
+    static int snap_narrow = -1;
+    if (snap_narrow < 0) { const char *e = getenv("LARECOMP_COMPUTE_SNAP_NARROW"); snap_narrow = !(e && !strcmp(e, "0")); }
+    CsProg *cp = NULL;
+    bool depth_touched = true;
+    if (snap_narrow && st.program && gx && gy && gz) {
+        cp = compute_program(st.program);
+        if (cp && !cp->si->uses_gmem_store) depth_touched = false;  // read-only compute: sources unchanged
+        else if (cp) depth_touched = compute_snap_invalidate();
+    }
+    if (!cp) { snap_reason = "compute"; snapshots_invalidate(NULL); }
+    if (depth_touched) g_depth_write_seq++;
     if (!st.program || !gx || !gy || !gz) return;
-    CsProg *cp = compute_program(st.program);
-    if (!cp) return;
+    if (!cp) { cp = compute_program(st.program); if (!cp) return; }
     static int trace = -1;
     if (trace < 0) trace = getenv("LARECOMP_TRACE_CS") != NULL;
 #define CST(x) do { if (trace) { fprintf(stderr, "[cs] %s\n", x); fflush(stderr); } } while (0)
@@ -3531,6 +3675,7 @@ static void scene_upscale_draw(Prog *pr, CmdRec *r) {
             st.rt_dirty = true;
             scene_up_tex = t;
             scene_up_img = same_up;
+            scene_up_frame = renderer_present_count();
             scene_up_same_size = 1;
             scene_up_in_w = in.width; scene_up_in_h = in.height;
             scene_up_out_w = ow; scene_up_out_h = oh;
@@ -3590,6 +3735,7 @@ static void scene_upscale_draw(Prog *pr, CmdRec *r) {
         st.rt_dirty = true;
         scene_up_tex = t;
         scene_up_img = up;
+        scene_up_frame = renderer_present_count();
         scene_up_same_size = 0;
         scene_up_in_w = in.width; scene_up_in_h = in.height;
         scene_up_out_w = ow; scene_up_out_h = oh;
@@ -3644,6 +3790,11 @@ static void scene_upscale_draw(Prog *pr, CmdRec *r) {
         return;
     }
 }
+
+// metal.m present: did this frame's composite already upscale the scene with MetalFX (so the present
+// path must neither SMAA nor CAS a second time)? scene_up_img is reset by every draw's
+// scene_upscale_draw, so latch the frame it was last set in instead.
+bool renderer_scene_upscaled(void) { return scene_up_frame == renderer_present_count() && scene_up_frame != 0; }
 
 static void draw(CmdRec *r, bool indexed) {
     if (!st.program) { stat_skipped++; return; }
@@ -3847,7 +3998,7 @@ static void draw(CmdRec *r, bool indexed) {
     if (g_debug_frame || addr_hit || (log_rt_w && st.rt.ncolor && st.rt.color[0] && (int)st.rt.color[0]->width == log_rt_w &&
                           (int)st.rt.color[0]->height == log_rt_h))
         debug_draw(pr, r, indexed);
-    resolve_feedback(pr);
+    resolve_feedback(pr, fkey.soft_depth_cmp != 0);
     scene_upscale_draw(pr, r);
     // this draw's writes make snapshots of its attachments stale (only slots the FS actually writes)
     uint32_t draw_w = 0;
@@ -4140,7 +4291,7 @@ static void draw(CmdRec *r, bool indexed) {
         }
         if (pobj == pending) {
             if (sync_bake || sync_shaders()) pobj = nil;  // compile synchronously below rather than skipping bake
-            else { stat_skipped++; return; }
+            else { stat_skipped++; fb_detour_restore(); return; }
         }
     }
     if (!pobj) {
@@ -4164,10 +4315,11 @@ static void draw(CmdRec *r, bool indexed) {
                 __atomic_fetch_add(&stat_compiles, 1, __ATOMIC_RELAXED);
             }];
             stat_skipped++;
+            fb_detour_restore();
             return;
         }
     }
-    if (pobj == [NSNull null]) { stat_skipped++; return; }
+    if (pobj == [NSNull null]) { stat_skipped++; fb_detour_restore(); return; }
     pipe = pobj;
     pipe_tab[pslot].key = phash;
     pipe_tab[pslot].pipe = (__bridge void *)pipe;  // retained by the cache dictionary
@@ -4709,9 +4861,17 @@ static void draw(CmdRec *r, bool indexed) {
             ec.sc_set = true;
         }
     }
-    if (pr->fi->uses_rscale) {  // [0] = render target scale, [1 + i] = scale of texture i
+    if (pr->fi->uses_rscale) {  // [0] = render target scale, [1 + i] = scale of texture i (+ lod bias in .zw)
         float rs[66][4] = {{rscale_sx, rscale_sy, vp_ox, vp_oy}};
-        for (int i = 0; i < pr->fi->ntex && i < 64; i++) { rs[1 + i][0] = tex_sc[1][i][0]; rs[1 + i][1] = tex_sc[1][i][1]; }
+        // The upscale offset applies while rendering into the scene targets (their pixels are magnified to
+        // the display); samples in passes into the final image are already at display scale.
+        float bias_off = (st.rt.ncolor && renderer_texture_group(st.rt.color[0]) == 2) ? lod_upscale_offset() : 0.0f;
+        for (int i = 0; i < pr->fi->ntex && i < 64; i++) {
+            rs[1 + i][0] = tex_sc[1][i][0]; rs[1 + i][1] = tex_sc[1][i][1];
+            float b = tex_bias[1][i] + bias_off;
+            rs[1 + i][2] = b < -4.0f ? -4.0f : b > 4.0f ? 4.0f : b;
+            rs[1 + i][3] = bias_off;
+        }
         if (fkey.flip_x) rs[65][0] = (float)st.rt.color[0]->width;  // (mirror mode: the composite's width, guest pixels)
         enc_set_bytes(enc, 1, rs, (NSUInteger)(fkey.flip_x ? 66 : 1 + pr->fi->ntex) * 16, RSCALE_BUFFER_INDEX);
     }
@@ -4761,7 +4921,7 @@ static void draw(CmdRec *r, bool indexed) {
             id<MTLBuffer> ib = expand_indices(mode, count, NULL, 0, first, &n);
             [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:n indexType:MTLIndexTypeUInt32 indexBuffer:ib
                      indexBufferOffset:0 instanceCount:inst baseVertex:0 baseInstance:base_inst];
-        } else { stat_skipped++; return; }
+        } else { stat_skipped++; fb_detour_restore(); return; }
     } else {
         uint32_t itype = (uint32_t)r->x[1], count = (uint32_t)r->x[2];
         uint64_t iaddr = r->x[3];
@@ -4894,6 +5054,7 @@ static void draw(CmdRec *r, bool indexed) {
             st.rt_dirty = true;
         }
     }
+    fb_detour_restore();  // (depth detour: hand the guest's RT set back intact)
 }
 
 // ------------------------------------------------------------------ texture copies

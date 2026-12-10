@@ -1,4 +1,5 @@
 #include <sys/mman.h>
+#include <math.h>
 #include "paths.h"
 #include "settings.h"
 #include "ui/menu.h"
@@ -900,6 +901,9 @@ void backend_clear_window(void) {
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 void renderer_save_texture(id<MTLTexture> tex, const char *path);
+bool renderer_scene_upscaled(void);  // (renderer.m: this frame's composite already ran the scene scaler)
+void renderer_set_display_ratio(float r);
+void renderer_note_gpu_interval(double t0, double t1);
 
 // Scanout shows the bytes the game wrote: sample sRGB textures through a non-sRGB view so the
 // present/screenshot shaders pass them through instead of decoding to linear.
@@ -1096,13 +1100,120 @@ static id<MTLTexture> smaa_encode(id<MTLCommandBuffer> cb, id<MTLTexture> in) {
     return out;
 }
 
+// FSR1 RCAS after the MetalFX spatial scaler (the Vulkan path sharpens EASU the same way, shaders.c rcas):
+// compensates the spatial upscale's softness for <0.3 ms at 1440p. Strength comes from LARECOMP_CAS_STOPS
+// (AMD's convention: sharpness = exp2(-stops); default 0.2 stops as in vulkan/exec.c, 0 = strongest) and
+// LARECOMP_NO_CAS=1 / LARECOMP_CAS=off turns it off. One output texture per caller (0 scene, 1 present):
+// both may be live in one frame. A format the pipeline cannot render to falls back to the input.
+static float cas_sharpness(void) {
+    static float sharp = -1;
+    if (sharp >= 0) return sharp;
+    sharp = 0;
+    const char *off = getenv("LARECOMP_NO_CAS");
+    const char *ce = getenv("LARECOMP_CAS");
+    if ((off && strcmp(off, "0")) || (ce && !strcmp(ce, "off"))) return sharp;
+    const char *se = getenv("LARECOMP_CAS_STOPS");
+    double stops = se ? atof(se) : ce ? atof(ce) : 0.2;
+    if (stops < 0) stops = 0;
+    if (stops > 4) stops = 4;
+    sharp = (float)exp2(-stops);
+    return sharp;
+}
+
+static id<MTLTexture> cas_encode(id<MTLCommandBuffer> cb, id<MTLTexture> in, int slot) {
+    float sharp = cas_sharpness();
+    if (sharp <= 0 || !in || !dev) return nil;
+    static bool failed;
+    if (failed) return nil;
+    static id<MTLRenderPipelineState> pipe;
+    static MTLPixelFormat pipe_fmt;
+    static id<MTLTexture> out_tex[2];
+    if (!pipe || pipe_fmt != in.pixelFormat) {
+        static NSString *src;
+        if (!src) src =
+            @"#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "struct V { float4 pos [[position]]; };\n"
+            "vertex V cas_vs(uint vid [[vertex_id]]) {\n"
+            "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
+            "  V o; o.pos = float4(p * 2.0 - 1.0, 0, 1); return o; }\n"
+            "struct P { float sharp; float w; float h; float pad; };\n"
+            "fragment float4 cas_fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], constant P &pc [[buffer(0)]]) {\n"
+            "  int2 sz = int2((int)pc.w, (int)pc.h);\n"
+            "  int2 ip = clamp(int2(in.pos.xy), int2(0), sz - 1);\n"
+            "  auto tap = [&](int2 p) { return t.read(uint2(clamp(p, int2(0), sz - 1))).rgb; };\n"
+            "  float3 b = tap(ip + int2(0, -1)), d = tap(ip + int2(-1, 0)), e = tap(ip), f = tap(ip + int2(1, 0)), h = tap(ip + int2(0, 1));\n"
+            "  auto lum = [](float3 c) { return c.g + 0.5f * (c.r + c.b); };\n"
+            "  float bL = lum(b), dL = lum(d), eL = lum(e), fL = lum(f), hL = lum(h);\n"
+            "  float nz = 0.25f * (bL + dL + fL + hL) - eL;\n"
+            "  float rng = max(max(max(bL, dL), max(eL, fL)), hL) - min(min(min(bL, dL), min(eL, fL)), hL);\n"
+            "  nz = 1.0f - 0.5f * clamp(abs(nz) / max(rng, 1.0f / 65536.0f), 0.0f, 1.0f);\n"
+            "  float3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));\n"
+            "  float3 hitMin = min(mn4, e) / max(4.0f * mx4, float3(1.0f / 65536.0f));\n"
+            "  float3 hitMax = (1.0f - max(mx4, e)) / min(4.0f * mn4 - 4.0f, float3(-1.0f / 65536.0f));\n"
+            "  float3 lobeRGB = max(-hitMin, hitMax);\n"
+            "  float lobe = clamp(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), -0.1875f, 0.0f) * pc.sharp * nz;\n"
+            "  float a = t.read(uint2(ip)).a;\n"
+            "  return float4((lobe * (b + d + f + h) + e) / (4.0f * lobe + 1.0f), a); }\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+        if (!lib) { LOG("[cas] shader: %s\n", err.localizedDescription.UTF8String); failed = true; return nil; }
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"cas_vs"];
+        pd.fragmentFunction = [lib newFunctionWithName:@"cas_fs"];
+        pd.colorAttachments[0].pixelFormat = in.pixelFormat;
+        pipe = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        if (!pipe) { LOG("[cas] pipeline (%lu): %s\n", (unsigned long)in.pixelFormat, err.localizedDescription.UTF8String); failed = true; return nil; }
+        pipe_fmt = in.pixelFormat;
+        static int logged;
+        if (!logged++) LOG("[cas] RCAS after MetalFX (stops %.2f)\n", -log2f(sharp));
+    }
+    id<MTLTexture> out = out_tex[slot];
+    if (!out || out.width != in.width || out.height != in.height || out.pixelFormat != in.pixelFormat) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:in.pixelFormat width:in.width height:in.height mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        out = [dev newTextureWithDescriptor:td];
+        if (!out) { failed = true; return nil; }
+        out_tex[slot] = out;
+    }
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = out;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+    [e setRenderPipelineState:pipe];
+    [e setFragmentTexture:in atIndex:0];
+    float pc[4] = {sharp, (float)in.width, (float)in.height, 0};
+    [e setFragmentBytes:pc length:sizeof pc atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    return out;
+}
+
+// Video-tab Anti-aliasing = SMAA (or LARECOMP_AA): on in the present path below and, at the scene's own
+// size before the scene MetalFX scaler (the scaler expects an anti-aliased input; SMAA at 1600x900 is
+// far cheaper than at the output size, and the present's copy then skips its turn).
+static bool aa_smaa_wanted(void) {
+    static int aa_env = -2;
+    if (aa_env == -2) { const char *e = getenv("LARECOMP_AA"); aa_env = e ? (!strcmp(e, "off") || !strcmp(e, "0") ? 0 : 1) : -1; }
+    return aa_env >= 0 ? aa_env != 0 : g_settings.antialias == AA_SMAA;
+}
+static bool scene_smaa_on(void) {  // LARECOMP_SMAA_SCENE=0: legacy (SMAA only at present size)
+    static int on = -1;
+    if (on < 0) on = !(getenv("LARECOMP_SMAA_SCENE") && !strcmp(getenv("LARECOMP_SMAA_SCENE"), "0"));
+    return on;
+}
+
 static id<MTLTexture> metalfx_encode(id<MTLCommandBuffer> cb, id<MTLTexture> in) {
     g_fx.colorTexture = in;
     g_fx.inputContentWidth = in.width;
     g_fx.inputContentHeight = in.height;
     g_fx.outputTexture = g_fx_out;
     [g_fx encodeToCommandBuffer:cb];
-    return g_fx_out;
+    if (renderer_scene_upscaled()) return g_fx_out;  // (the scene scaler already sharpened its output)
+    id<MTLTexture> sharp = cas_encode(cb, g_fx_out, 1);
+    return sharp ? sharp : g_fx_out;
 }
 
 // The scene -> final image composite's upscaler (renderer.m scene_upscale): 3D scene at the internal resolution -> the
@@ -1146,12 +1257,18 @@ id<MTLTexture> renderer_metalfx_scene(id<MTLCommandBuffer> cb, id<MTLTexture> in
                 (unsigned long)ow, (unsigned long)oh, g_sfx ? "ok" : "FAILED");
     }
     if (!g_sfx || !g_sfx_out) return nil;
-    g_sfx.colorTexture = in;
-    g_sfx.inputContentWidth = in.width;
-    g_sfx.inputContentHeight = in.height;
+    // SMAA first, at the scene's internal size: the spatial scaler expects an anti-aliased input, and
+    // 1600x900 SMAA is much cheaper than the present path's output-size SMAA it replaces (present skips
+    // its turn when the scene was upscaled: renderer_scene_upscaled).
+    id<MTLTexture> smaa_in = in;
+    if (scene_smaa_on() && aa_smaa_wanted()) smaa_in = smaa_encode(cb, in);
+    g_sfx.colorTexture = smaa_in;
+    g_sfx.inputContentWidth = smaa_in.width;
+    g_sfx.inputContentHeight = smaa_in.height;
     g_sfx.outputTexture = g_sfx_out;
     [g_sfx encodeToCommandBuffer:cb];
-    return g_sfx_out;
+    id<MTLTexture> sharp = cas_encode(cb, g_sfx_out, 0);
+    return sharp ? sharp : g_sfx_out;
 }
 
 
@@ -1337,6 +1454,9 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
         metal_note_frame_timing(gpu_ms, dt_ms);
         OutScale os;
         output_scale(dw, dh, widescreen_allowed(), now_ns / 1e9, gpu_ms, &os);
+        // Internal->display magnification of the scene (renderer.m's LOD-bias upscale offset):
+        // 1x on a 1440-line drawable is 1440/900 = 1.6, Match is 1.
+        if (os.scene_sy > 0.1) renderer_set_display_ratio((float)(dh / (900.0 * os.scene_sy)));
         double sx = os.sx, sy = os.sy, vx = os.vx, vy = os.vy, vw = os.vw, vh = os.vh, shape = os.shape;
         bool reshape = shape != 1.0;
         // interiors / dungeons: their 16:9 centre, or the part inside a room wider than one screen
@@ -1356,10 +1476,10 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
         renderer_set_scene_scale((float)os.scene_sx, (float)os.scene_sy);
         if (b && b->tex) {
             id<MTLTexture> src = raw_view(b->tex);
-            // SMAA (Video tab "Anti-aliasing"): first, at the game image's size (MetalFX then upscales its result)
-            static int aa_env = -2;
-            if (aa_env == -2) { const char *e = getenv("LARECOMP_AA"); aa_env = e ? (!strcmp(e, "off") || !strcmp(e, "0") ? 0 : 1) : -1; }
-            if (aa_env >= 0 ? aa_env != 0 : g_settings.antialias == AA_SMAA) {
+            // SMAA (Video tab "Anti-aliasing"): at the game image's size before MetalFX - unless the
+            // composite already anti-aliased the scene at its internal size and upscaled it for us
+            // (renderer_metalfx_scene), in which case this output-size pass would only cost time.
+            if (aa_smaa_wanted() && !(scene_smaa_on() && renderer_scene_upscaled())) {
                 [enc endEncoding];
                 src = smaa_encode(cb, src);
                 MTLRenderPassDescriptor *rp2 = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1437,6 +1557,7 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
             [cb presentDrawable:drawable atTime:CACurrentMediaTime() + 1.0 / 60.0];
         else
             [cb presentDrawable:drawable];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { renderer_note_gpu_interval(done.GPUStartTime, done.GPUEndTime); }];
         [cb commit];
         if (shot_tex) {
             [cb waitUntilCompleted];

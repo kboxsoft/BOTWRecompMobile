@@ -636,6 +636,16 @@ static const char *MSUV2(Ctx *c, int slot, const char *lod, const char *x, const
     return o;
 }
 
+// Metal LOD bias: MTLSamplerState has no lodBias (Vulkan sets mipLodBias from the same guest desc), so
+// implicit fragment samples carry bias(rscale[slot+1].z) - guest bias + upscale offset, filled per draw by
+// the Metal renderer into the otherwise-unused rscale zw. Explicit TEX bias gains the offset (rscale.w).
+// LARECOMP_NO_LOD_BIAS=1: no bias() anywhere (the pre-existing behaviour, for A/B).
+static bool lod_bias_on(Ctx *c) {
+    static int on = -1;
+    if (on < 0) on = getenv("LARECOMP_NO_LOD_BIAS") == NULL;
+    return on && c->stage == STAGE_FRAGMENT;
+}
+
 // TEXS / TLDS: texture_info selects target and coordinate layout
 static const char *alayer(Ctx *c, const char *r, int slot, char *buf) {
     if (c->glsl) sprintf(buf, "min(%s, uint(tsize%d(0).z) - 1u)", r, slot);
@@ -891,6 +901,18 @@ static void emit_texs(Ctx *c, uint64_t w, bool fetch) {
             sprintf(call, "t%d.sample(s%d, float3(%s, %s, %s), level(%s))", slot, slot, F(A), F(A1), F(Bv), F(B1)); break;
         default: fail(c, "texs info %d", info); return;
         }
+        // Implicit-LOD infos (0/1/7/10/12): the guest sampler's lod bias (dropped by Metal samplers) plus
+        // the upscale offset ride in rscale[slot + 1].z, filled per draw by the renderer.
+        if (lod_bias_on(c) && (info == 0 || info == 1 || info == 7 || info == 10 || info == 12)) {
+            char ins[64];
+            snprintf(ins, sizeof ins, ", bias(rscale[%d].z)", slot + 1);
+            size_t cl = strlen(call), il = strlen(ins);
+            if (cl > 0 && call[cl - 1] == ')' && cl + il < sizeof call) {
+                memmove(call + cl - 1 + il, call + cl - 1, 2);
+                memcpy(call + cl - 1, ins, il);
+            }
+            c->uses_rscale = true;
+        }
     } else {
         switch (info) {
         case 0: slot = tex_slot(c, index, TEXTYPE_1D, false, false);
@@ -968,12 +990,21 @@ static void emit_tex(Ctx *c, uint64_t w, bool bindless) {
         sprintf(lod_expr, "as_type<float>(r%d)", pr);
         // (vertex stages have no bias: the Switch's texture unit takes it as the explicit level, as glsl_sample does)
         if (c->stage != STAGE_FRAGMENT) sprintf(lod, ", level(%s)", lod_expr);
+        else if ((lod_mode == 2 || lod_mode == 6) && lod_bias_on(c)) {
+            // explicit guest bias + the renderer's per-slot upscale offset (rscale[slot + 1].w)
+            sprintf(lod, ", bias((%s) + rscale[%d].w)", lod_expr, slot + 1);
+            c->uses_rscale = true;
+        }
         else sprintf(lod, lod_mode == 2 || lod_mode == 6 ? ", bias(%s)" : ", level(%s)", lod_expr);
         pr++;
     } else if (lod_mode == 1) {
         strcpy(lod, ", level(0)");
     } else if (c->stage != STAGE_FRAGMENT) {
         strcpy(lod, ", level(0)");
+    } else if (!dc && lod_bias_on(c)) {
+        // implicit LOD: guest sampler lod bias + upscale offset from rscale[slot + 1].z (see lod_bias_on)
+        sprintf(lod, ", bias(rscale[%d].z)", slot + 1);
+        c->uses_rscale = true;
     }
     // Vertex 2D lookups rounded to 1/256 of a guest texel (M1a-3.3; the terrain height tiles' shared edges).
     if (c->stage == STAGE_VERTEX && !dc && target == 1) {
