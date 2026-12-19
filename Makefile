@@ -30,6 +30,11 @@ MINFLAG   := $(if $(MACOS_MIN),-mmacosx-version-min=$(MACOS_MIN))
 CC        := clang $(MINFLAG)
 CXX       := clang++ $(MINFLAG)
 IMGUI     := third_party/imgui
+# BCML mods (.bnp, 7z archives: runtime/bnp_7z.c): the LZMA SDK's 7z reader (third_party/lzma, public domain), as
+# android/botwrecompandroid/app/src/main/cpp/CMakeLists.txt builds it
+LZMA      := third_party/lzma
+LZMA_SRC  := $(addprefix $(LZMA)/,7zAlloc.c 7zArcIn.c 7zBuf.c 7zCrc.c 7zCrcOpt.c 7zDec.c 7zFile.c 7zStream.c \
+                                    Bcj2.c Bra.c Bra86.c BraIA64.c CpuArch.c Delta.c Lzma2Dec.c LzmaDec.c)
 
 # Homebrew for development builds; DEPS=<prefix> for the pinned libraries `make deps-macos` builds.
 SDL       := $(or $(DEPS),/opt/homebrew/opt/sdl3)
@@ -77,6 +82,7 @@ UI_OBJ      := $(patsubst runtime/%.mm,$(B)/rt/%.o,$(UI_SRC))
 IMGUI_SRC   := $(IMGUI)/imgui.cpp $(IMGUI)/imgui_draw.cpp $(IMGUI)/imgui_tables.cpp $(IMGUI)/imgui_widgets.cpp \
                $(IMGUI)/backends/imgui_impl_sdl3.cpp
 IMGUI_OBJ   := $(patsubst $(IMGUI)/%.cpp,$(B)/imgui/%.o,$(IMGUI_SRC)) $(B)/imgui/imgui_impl_metal.o
+LZMA_OBJ    := $(patsubst $(LZMA)/%.c,$(B)/lzma/%.o,$(LZMA_SRC))
 ifneq ($(METAL_READY),)
 IMGUI_OBJ +=
 endif
@@ -121,6 +127,12 @@ $(B)/rt/%.o: runtime/%.c $(RT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(RTFLAGS) -c $< -o $@
 
+$(B)/rt/bnp_7z.o: RTFLAGS += -I$(LZMA)
+
+$(B)/lzma/%.o: $(LZMA)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(RTFLAGS) -I$(LZMA) -c $< -o $@
+
 # SMAA (third_party/smaa, MIT): the reference shader as a C string for runtime/nvn/smaa_data.c.
 $(B)/inc/smaa_hlsl.inc: third_party/smaa/SMAA.hlsl
 	@mkdir -p $(dir $@)
@@ -149,7 +161,7 @@ $(B)/imgui/imgui_impl_metal.o: $(IMGUI)/backends/imgui_impl_metal.mm
 	$(CXX) $(CXXFLAGS) $(UIFLAGS) -c $< -o $@
 
 # linked to a temp file, then renamed over: a copy of the game still running keeps its (old) file.
-$(EXE): $(RT_OBJ) $(BACKEND_OBJ) $(UI_OBJ) $(IMGUI_OBJ)
+$(EXE): $(RT_OBJ) $(BACKEND_OBJ) $(UI_OBJ) $(IMGUI_OBJ) $(LZMA_OBJ)
 	@mkdir -p $(dir $@)link
 	$(CXX) -o $(dir $@)link/$(notdir $@) $^ $(LDFLAGS)
 	mv -f $(dir $@)link/$(notdir $@) $@
@@ -168,7 +180,7 @@ gen:
 	cd tools && ../$(PY) gen.py main ../extracted/exefs/main 0x7000000000 ../$(GEN)/main --simd asm
 
 # Runtime objects only (no generated game code, no link): the M1a-2 compile check. `METAL_READY` empty today.
-runtime-objs: $(RT_OBJ) $(BACKEND_OBJ) $(UI_OBJ)
+runtime-objs: $(RT_OBJ) $(BACKEND_OBJ) $(UI_OBJ) $(LZMA_OBJ)
 
 deps-macos:
 	MACOS_MIN=$(MACOS_MIN) DEPS=$(CURDIR)/build/deps-macos apple/deps/build_deps_macos.sh

@@ -18,6 +18,11 @@ include(${R}/android/gamelib_id.cmake)  # (GAMELIB_ID: the same as botwgame.so's
 message(STATUS "GAMELIB_ID ${GAMELIB_ID}")
 
 add_subdirectory(${R}/third_party/libadrenotools ${CMAKE_BINARY_DIR}/adrenotools)
+# Qualcomm's custom drivers (891.x) on Android 15: an API 36 Binder symbol they import, defined in the driver's namespace
+# (android/common/adreno_binder_compat.c; -z global so the driver's libraries find it, with a version script so
+# linkernsbypass's android_get_exported_namespace data symbol is kept local and doesn't shadow bionic on Android 11, #790)
+target_sources(hook_impl PRIVATE ${R}/android/common/adreno_binder_compat.c)
+target_link_options(hook_impl PRIVATE -z global -Wl,--version-script=${R}/android/common/hook_impl.map)
 
 add_library(SDL3 SHARED IMPORTED)
 set_target_properties(SDL3 PROPERTIES IMPORTED_LOCATION ${DEPS}/lib/libSDL3.so)
@@ -52,10 +57,17 @@ set(IMGUI ${R}/third_party/imgui)
 set(IMGUI_SRC ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp
     ${IMGUI}/backends/imgui_impl_sdl3.cpp ${IMGUI}/backends/imgui_impl_vulkan.cpp)
 
+# BCML mods (.bnp, 7z archives: runtime/bnp_7z.c): the LZMA SDK's 7z reader (third_party/lzma, public domain)
+set(LZMA ${R}/third_party/lzma)
+set(LZMA_SRC ${LZMA}/7zAlloc.c ${LZMA}/7zArcIn.c ${LZMA}/7zBuf.c ${LZMA}/7zCrc.c ${LZMA}/7zCrcOpt.c ${LZMA}/7zDec.c
+    ${LZMA}/7zFile.c ${LZMA}/7zStream.c ${LZMA}/Bcj2.c ${LZMA}/Bra.c ${LZMA}/Bra86.c ${LZMA}/BraIA64.c ${LZMA}/CpuArch.c
+    ${LZMA}/Delta.c ${LZMA}/Lzma2Dec.c ${LZMA}/LzmaDec.c)
+set_source_files_properties(${R}/runtime/bnp_7z.c PROPERTIES INCLUDE_DIRECTORIES ${LZMA})
+
 add_library(coop_opus STATIC IMPORTED)
 set_target_properties(coop_opus PROPERTIES IMPORTED_LOCATION "${DEPS}/lib/libopus.a")
 add_library(main SHARED ${R}/runtime/platform/android_voice_opus.c ${RT_SRC} ${R}/runtime/platform/android.c ${VK_SRC} ${UI_SRC} ${IMGUI_SRC}
-            ${DEPS}/volk/volk.c ${R}/android/common/guest_window.c ${R}/runtime/native_gate.S)
+            ${DEPS}/volk/volk.c ${R}/android/common/guest_window.c ${R}/runtime/native_gate.S ${LZMA_SRC})
 # the UI sources are plain C++ apart from __APPLE__ blocks (compiled as C++ on Android)
 set_source_files_properties(${UI_SRC} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xc++")
 set_source_files_properties(${R}/runtime/gamelib.c PROPERTIES COMPILE_DEFINITIONS "GAMELIB_ID=\"${GAMELIB_ID}\"")

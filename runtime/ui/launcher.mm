@@ -231,6 +231,22 @@ static std::string romfs_link_target(const std::string &root) {
     return std::string(t, n);
 }
 
+#ifdef __ANDROID__
+static bool android_all_files(void);  // (the access to all files Android gives the app: what reads a folder in place)
+#endif
+// Game files used in place that can't be read: the access to all files taken back (#712: HyperOS after an update) is
+// said as such - Android's page for it opens once (main loop) - instead of the folder being "moved"
+static const char k_folder_unreadable[] = "The game files folder was moved or can't be read";
+static const char k_need_all_files[] =
+    "Android doesn't let the app read your game files folder any more: allow access to all files on the page that "
+    "opened (Settings > Apps > BOTWRecompAndroid), then come back";
+static const char *in_place_unreadable(void) {
+#ifdef __ANDROID__
+    if (!android_all_files()) return k_need_all_files;
+#endif
+    return k_folder_unreadable;
+}
+
 // The copied game files alone ("" = there), without the game code built from them: of a version this app runs, the
 // one whose folder root is (runtime/paths.h)
 static std::string check_copied_files(const std::string &root) {
@@ -243,10 +259,10 @@ static std::string check_copied_files(const std::string &root) {
     struct stat lst;
     if (!linked.empty() && stat(linked.c_str(), &lst) == 0 && S_ISREG(lst.st_mode)) {  // (in place: the player's romfs.bin)
         char bad[128];
-        return romfs_image_ok(linked.c_str(), bad, sizeof bad) ? "" : "The game files folder was moved or can't be read";
+        return romfs_image_ok(linked.c_str(), bad, sizeof bad) ? "" : in_place_unreadable();
     }
     if (!linked.empty())  // (used in place: the player's own romfs/, runtime/services/fs.c)
-        return file_exists(linked + "/System/Version.txt") ? "" : "The game files folder was moved or can't be read";
+        return file_exists(linked + "/System/Version.txt") ? "" : in_place_unreadable();
     if (!file_exists(root + "/romfs.bin")) return "Game data missing";
     char why[128];  // (a copy cut short: the game would abort at start, runtime/romfs_build.c)
     if (!romfs_image_ok((root + "/romfs.bin").c_str(), why, sizeof why)) return "Game data incomplete: set up the game files again";
@@ -598,6 +614,25 @@ static void android_call(const char *method) {  // a static method of the activi
     if (env->ExceptionCheck()) env->ExceptionClear();
     env->DeleteLocalRef(c);
     env->DeleteLocalRef(act);
+}
+
+// Android 11+: the access to all files (BOTWRecompAndroidActivity.allFilesAccess); asked at most once a second
+static bool android_all_files(void) {
+    static bool ok = true;
+    static Uint64 next;
+    Uint64 now = SDL_GetTicks();
+    if (now < next) return ok;
+    next = now + 1000;
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return ok;
+    jclass c = env->GetObjectClass(act);
+    jmethodID m = env->GetStaticMethodID(c, "allFilesAccess", "()Z");
+    if (m) ok = env->CallStaticBooleanMethod(c, m) != JNI_FALSE;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(c);
+    env->DeleteLocalRef(act);
+    return ok;
 }
 
 // The app closed and opened again, the settings saved first (the menu's options read once as it starts: menu.mm)
@@ -1912,11 +1947,7 @@ static void version_rows(bool busy, bool focus) {
                                         "1.6.0, 1.8.2 and 1.9.0 start from a copy of 1.0.0's saves and settings. Choosing another "
                                         "one starts BOTWRecompAndroid again with it.");
         if (busy || g_switching_to || (!set_up && v != cur)) opt_disable_next();
-        if (opt_radio(label.c_str(), v == cur, desc.c_str()) && v != cur && set_up) switch_to_version(v);
-        if (focus && v == cur) {  // (a skipped window submits no item: no id to focus)
-            ImGuiID id = ImGui::GetItemID();
-            if (id) ImGui::SetFocusID(id, ImGui::GetCurrentWindow());
-        }
+        if (opt_radio(label.c_str(), v == cur, desc.c_str(), focus && v == cur) && v != cur && set_up) switch_to_version(v);
     }
 }
 
@@ -2512,12 +2543,20 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
         SizeOverride so(9);
         text(dl, F_BADGE, ImVec2(tx, ty + l1 + 7 * k), UI_RGBA(0xC3, 0xCB, 0xB4, 0xFF), "ANDROID", 0, 0, 4.4f);
     }
+    // the project's Discord server, at the right end (then BETA before it)
+    float right_x = B.x - hx;
+    {
+        float dh = 40 * k;
+        ImVec2 dsz = discord_size(dh);
+        if (discord_button(ImVec2(right_x - dsz.x, A.y + hy + (mark - dh) * 0.5f), dh)) SDL_OpenURL(DISCORD_INVITE);
+        right_x -= dsz.x + 14 * k;
+    }
     std::string ver = app_version();
     if (ver.find("beta") != std::string::npos) {
         SizeOverride so(11);
         const char *t = "BETA";
         ImVec2 ts = text_size(F_BADGE, t, 0, 0, 1.8f);
-        ImVec2 b1(B.x - hx, A.y + hy + mark * 0.5f + (ts.y + 14 * k) * 0.5f), b0(b1.x - ts.x - 24 * k, b1.y - ts.y - 14 * k);
+        ImVec2 b1(right_x, A.y + hy + mark * 0.5f + (ts.y + 14 * k) * 0.5f), b0(b1.x - ts.x - 24 * k, b1.y - ts.y - 14 * k);
         dl->AddRectFilled(b0, b1, UI_RGBA(0x15, 0x2C, 0x35, 0x4D), 6 * k);
         dl->AddRect(b0, b1, UI_RGBA(0xE4, 0xCC, 0x89, 0x45), 6 * k, 0, fmaxf(1, k));
         text(dl, F_BADGE, ImVec2(b0.x + 12 * k, b0.y + 7 * k), UI_RGBA(0xEA, 0xD8, 0xA1, 0xFF), t, 0, 0, 1.8f);
@@ -2770,7 +2809,7 @@ extern "C" void launcher_run(const char *root) {
         io.Fonts->Clear();
         ui::forget_context(ctx);  // Karla face* were into the cleared atlas
         g_font_small = g_font_menu = g_font_title = io.Fonts->AddFontDefault();
-    }
+    } else io.Fonts->ClearInputData();  // (free per-face font file buffers once the atlas is built: CJK .ttc is ~20 MB each)
     ImGuiStyle &st = ImGui::GetStyle();
     st.Colors[ImGuiCol_Header] = ImVec4(0, 0, 0, 0);
     st.Colors[ImGuiCol_HeaderHovered] = ImVec4(1, 1, 1, 0.08f);
@@ -2842,6 +2881,18 @@ extern "C" void launcher_run(const char *root) {
     }
     while (!play) {
         menu_apply_window_requests(win);  // (the Video tab's Fullscreen)
+#ifdef __ANDROID__
+        if (status == k_need_all_files) {  // (#712) Android's page once; back with the access given: the start screen
+            static bool asked;
+            if (!asked) asked = true, fprintf(stderr, "[launcher] game files in place: no access to all files\n"), android_call("openAllFilesAccess");
+            static double next;
+            if (ImGui::GetTime() >= next) {
+                next = ImGui::GetTime() + 1.0;
+                status = check_game_files(g_root);
+                if (status.empty()) { load_background(dev); page = MAIN; }
+            }
+        }
+#endif
         if (g_files_deleted) {  // (Settings > Prelaunch deleted them)
             g_files_deleted = false;
             status = check_game_files(g_root);

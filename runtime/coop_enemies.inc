@@ -1,8 +1,8 @@
 // Part of runtime/coop.c (included there, same translation unit): shared enemies for the host and its guests.
 // Ported from SavageWind-Coop (github.com/Jaumjvrs/SavageWind-Coop, MIT, Copyright (c) 2026 Revivedx and the Savage
 // Wind Recomp contributors): runtime/coop/enemies.inc (actor_hash, enemy_seen, enemy_body, enemy_follow, enemy_reapply,
-// enemy_inject, enemy_owner) and runtime/coop/enemies_frame.inc (enemies_frame, enemy_entry). Not ported: enemy life
-// scaling (ENEMYHP). Elsewhere: run-time enemies and animals (coop_spawned.inc: no HashId; the rules of the per-frame loop
+// enemy_inject, enemy_owner, enemy_hp_pct, enemy_hp_scale) and runtime/coop/enemies_frame.inc (enemies_frame, enemy_entry).
+// Elsewhere: run-time enemies and animals (coop_spawned.inc: no HashId; the rules of the per-frame loop
 // for them are here: `spawned`, `native`, `dead`), Stal enemies, placed animals, look-at, wake after a take-over
 // (coop_foes.inc), target steering (coop_target.inc), elemental status (coop_elem.inc), townspeople (coop_npc.inc).
 // Bodies: enemy_body also tries the physics instance's main body (*(actor+0x190)+0x78, the reference's third path), and an
@@ -77,7 +77,11 @@ typedef struct Enemy {
     uint32_t hash;
     uint64_t actor, unit, vtable;  // actor 0: not loaded here now (dead, unloaded, or not seen yet since a load)
     uint32_t unit_id;
-    int32_t base;        // its full life (the highest seen)
+    int32_t base;        // its full life (the highest seen; with ENEMYHP, raised for the players in the session)
+    int32_t raw;         // (ENEMYHP) its full life in the game's own units (the highest seen before raising)
+    uint32_t hp_pct;     // (ENEMYHP) the life percent this actor's life was raised to (0: not yet, a new actor)
+    uint64_t rel_actor;  // (ENEMYHP) the actor it had when all were released while it lived, and its unit id
+    uint32_t rel_uid;
     int32_t last;        // the life we last saw or wrote
     uint32_t own;        // damage our player dealt (running total, sent to the peer)
     uint32_t applied_remote;  // the peer's total last applied
@@ -135,6 +139,9 @@ typedef struct Enemy {
     int rise_n;
     uint64_t look_obj;   // follower: its look-at object, and whether the runner's looks at a player
     bool look_req;
+    uint8_t hk_kind, hk_pow;          // (HITKIND) the last hit our player left in a copy's receiver (the other game runs it)
+    uint64_t hk_seen_ns, hk_send_ns;  // ... when it was seen / when it raised our damage total (sent for 0.6 s)
+    uint32_t inj_kind;   // the kind of our last injected hit (enemy_inject_withdraw)
     char name[48];
 } Enemy;
 static void spawned_seen(uint64_t a, const char *name, int32_t life);  // (coop_spawned.inc)
@@ -500,6 +507,12 @@ static void enemy_seen(uint64_t a, const char *name) {
     e->mtx_follow = e->mtx_awake = false, e->mtx_chk_ns = 0;
     e->seen_ns = e->born_ns = plat_now_ns();
     if (life > e->base) e->base = life;
+    // (ENEMYHP) a new actor has the game's own life. The same actor again (released while it lived: an area change that
+    // came back, a guest's partner that changed) already has ours: its life is not the game's full life.
+    if (!(e->hp_pct && a == e->rel_actor && LD32(a + PROC_ID) == e->rel_uid)) {
+        if (life > e->raw) e->raw = life;
+        e->hp_pct = 0;
+    }
     e->last = life, e->pend = 0, e->inject_ns = 0, e->rec_kept = false;
     e->wake_ns = 0, e->rise_ns = 0, e->rise_n = 0, e->look_obj = 0, e->own_as[0] = 0;
     stal_revive(e);
@@ -660,6 +673,17 @@ static bool inject_on(void) {
     return !env_off_once("LARECOMP_COOP_NO_INJECT", &off);
 }
 static const uint16_t hit_rec[8] = {0x44, 0x48, 0x50, 0x54, 0x5c, 0x6c, 0x7c, 0x8c};
+// (HITKIND, Savage Wind Co-op 0.6.3, GitHub #111 there: the partner's spin or jump attack only made the enemy flinch in the
+// game that runs it) The copy of an enemy the other game runs keeps the hit our player's attack leaves in its receiver
+// (the kind at +0x54 and the power at +0x7c, there for the frame the game takes it); when that hit raises our damage
+// total, the kind and power go out with it for 0.6 s (enemy_entry, flags COOP_ENEMY_HITKIND). The game that runs the
+// enemy injects the other player's damage as that kind of hit, not the flinch kind 15: a knock-down hit knocks it down
+// there too, and so on every screen (the copies play the runner's AS). Taken over right after our hit, the enemy's
+// wake-up hit is that one (enemy_kick). LARECOMP_COOP_NO_HITKIND=1: off (the flinch hit as before; nothing sent).
+static bool hitkind_on(void) {
+    static int off = -1;
+    return !env_off_once("LARECOMP_COOP_NO_HITKIND", &off);
+}
 static void enemy_inject(Enemy *e, int damage, int kind) {
     uint64_t r = LD64(e->actor + ENEMY_RECEIVER);
     if (!in_window(r)) return;
@@ -675,12 +699,29 @@ static void enemy_inject(Enemy *e, int damage, int kind) {
     ST32(r + 0x6c, 0);
     ST32(r + 0x7c, 2);
     ST32(r + 0x8c, 0x10);
+    e->inj_kind = (uint32_t)kind;
+}
+// The same with a given power (HITKIND: the other game's hit as its game took it)
+static void enemy_inject_as(Enemy *e, int damage, int kind, int power) {
+    enemy_inject(e, damage, kind);
+    uint64_t r = LD64(e->actor + ENEMY_RECEIVER);
+    if (in_window(r)) ST32(r + 0x7c, (uint32_t)power);
+}
+// The other game's hit on enemy e in the last second (HITKIND): its kind and power. false: none (the flinch hit).
+static bool enemy_their_hit(const Enemy *e, int *kind, int *power) {
+    uint32_t f = 0;
+    double age = 9;
+    if (!hitkind_on() || !coop_net_remote_enemy_flags(e->hash, &f, &age) || !(f & COOP_ENEMY_HITKIND) || age > 1.0)
+        return false;
+    *kind = (int)((f & COOP_ENEMY_HIT_KIND_MASK) >> COOP_ENEMY_HIT_KIND_SHIFT);
+    *power = (int)((f & COOP_ENEMY_HIT_POW_MASK) >> COOP_ENEMY_HIT_POW_SHIFT);
+    return true;
 }
 // Not taken by the game (an enemy far away, whose receiver does not run: POCO, 2026-11-30, the record stood for minutes):
 // the hit is taken back, or it would come off as our player's damage whenever the enemy gets near.
 static void enemy_inject_withdraw(Enemy *e) {
     uint64_t r = LD64(e->actor + ENEMY_RECEIVER);
-    if (e->rec_kept && in_window(r) && LD32(r + 0x54) == 15 && LD32(r + 0x5c) == 2 && LD32(r + 0x44) <= 1)
+    if (e->rec_kept && in_window(r) && LD32(r + 0x54) == e->inj_kind && LD32(r + 0x5c) == 2 && LD32(r + 0x44) <= 1)
         for (int i = 0; i < 8; i++) ST32(r + hit_rec[i], e->rec[i]);
     e->rec_kept = false;
 }
@@ -798,6 +839,9 @@ static void enemy_entry(Cpu *c, Enemy *e, CoopEnemyDamage *o) {
         if (pid > 0) o->flags |= ((uint32_t)pid << COOP_ENEMY_OWNER_SHIFT) & COOP_ENEMY_OWNER_MASK;
     }
     if (!coop_net_is_host() && e->spawned && e->native && e->guest_runs) o->flags |= COOP_ENEMY_GUEST_RUNS;  // (the host runs ours)
+    if (e->hk_send_ns && plat_now_ns() - e->hk_send_ns < 600000000ull)  // (HITKIND)
+        o->flags |= COOP_ENEMY_HITKIND | ((uint32_t)e->hk_kind << COOP_ENEMY_HIT_KIND_SHIFT) |
+                    ((uint32_t)e->hk_pow << COOP_ENEMY_HIT_POW_SHIFT);
     if (e->mine) {
         uint64_t body = enemy_body(e->actor);
         if (body) {
@@ -824,6 +868,7 @@ static void enemies_release_all(void) {
     for (int i = 0; i < enemy_count; i++) {
         Enemy *e = &enemies[i];
         if (e->following && e->actor && enemy_alive(e)) follow_end(e);
+        e->rel_actor = e->actor && enemy_alive(e) ? e->actor : 0, e->rel_uid = e->unit_id;  // (ENEMYHP: enemy_seen)
         e->following = false, e->actor = 0, e->nslots = 0, e->unfreeze = 0;
         e->mtx_follow = e->mtx_awake = false;
     }
@@ -861,6 +906,87 @@ static int env_int_once(const char *name, int *cache) {
         *cache = e && atoi(e) > 0 ? atoi(e) : 0;
     }
     return *cache;
+}
+
+// (ENEMYHP, ported from the reference 0.6.2 runtime/coop/enemies.inc; the user's request 2026-12-12: "like Genshin Impact")
+// Shared enemies get a percent more life per extra player in the session (50: 2 players 150 %, 3 players 200 %, 4
+// players 250 %; 0: off, the game's own life). The host decides (Multiplayer > "Enemy life", settings coop_enemyhp;
+// LARECOMP_COOP_ENEMYHP=N overrides it on that device) and sends it in its name packets (protocol 104; to a PC in the
+// same field its 0.6 build reads: the PC applies the same rule); a guest uses the host's and leaves enemies at the
+// game's own life until it has heard it. Each game raises a new actor's life itself, by the same rule: the shared life
+// is `base - damage` in every game, so all need the same base. The count is the most players the host heard at once in
+// this room, sent with the setting (protocol 104; a guest counts itself until it has heard it, a PC counts itself): a
+// player who leaves or drops does not shrink it (the life does not go down mid-fight), a new room starts again at 1.
+// When it grows or the host changes the setting, enemies already met follow (the damage taken is kept).
+// Hits and kills stay the game's own (a raised life, not scaled damage: a scaled-back killing blow would come too late).
+// Not raised: animals, Stal bodies (each game's body follows its own head; the heads are raised). Bosses, Guardians,
+// Lynels and the rest are raised like any shared enemy (the PC does the same: a different rule would split the lives).
+static uint32_t ehp_now = 100;  // (enemy_hp_pct: the percent for this frame)
+static uint32_t enemy_hp_pct(void) {
+    static int env = -2, said = -2;
+    static unsigned n_max = 1, said_n;
+    static uint32_t serial;
+    if (env == -2) {
+        const char *v = getenv("LARECOMP_COOP_ENEMYHP");
+        env = v && *v ? atoi(v) : -1;
+        if (env > COOP_ENEMY_HP_MAX) env = COOP_ENEMY_HP_MAX;
+        if (env < -1) env = 0;
+    }
+    int mine = env >= 0 ? env : g_settings.coop_enemyhp;
+    coop_net_set_enemy_hp(mine);  // (what we send when hosting)
+    uint32_t room = coop_net_room_serial();
+    if (room != serial) {  // (a new room: its players are counted again)
+        if (n_max > 1) LOG("[coop] enemy life: a new room, the player count starts again\n");
+        serial = room, n_max = 1, said_n = 0;
+    }
+    int per = coop_net_enemy_hp();
+    if (per != said) {
+        said = per;
+        if (per < 0) LOG("[coop] enemy life: waiting for the host's setting\n");
+        else LOG("[coop] enemy life: +%d%% per extra player%s\n", per, per ? "" : " (off)");
+    }
+    unsigned n = 1 + (unsigned)__builtin_popcount(coop_net_players(3.0));
+    if (n > n_max) n_max = n;
+    coop_net_set_enemy_hp_players(n_max);  // (what we send when hosting)
+    // A guest goes by the host's count (it hears every player; a guest that joined later or came back counted fewer and
+    // its enemies had less life than the others'); its own until it has heard it, or the larger one for a moment
+    unsigned host_n = coop_net_enemy_hp_players(), use = host_n > n_max ? host_n : n_max;
+    if (host_n) use = host_n;
+    if (use != said_n) {
+        said_n = use;
+        if (per > 0) LOG("[coop] enemy life: %u players: enemies get %u%% of their life\n", use, 100 + per * (use - 1));
+    }
+    ehp_now = per <= 0 ? 100 : 100 + (uint32_t)per * (use - 1);
+    return ehp_now;
+}
+// Set this actor's life to its share (life = the life read this frame; updated). Keeps the damage it has taken, and a
+// drop since the last frame (a hit in the same frame) still reads as one.
+static void enemy_hp_scale(Enemy *e, int32_t *life) {
+    if (*life <= 0 || e->animal || stal_body_name(e->name)) return;
+    uint32_t pct = ehp_now;
+    if (e->hp_pct == pct) return;
+    // (reference HPSETUP, its GitHub #110) An enemy loaded again starts in the game's first step (life 1) while its full
+    // life is known from before: the extra life went onto that 1, then the game's set-up wrote its own life over it.
+    // It waits until the game has set it up.
+    if (!e->hp_pct && *life == 1 && e->raw > 1) return;
+    if (!e->hp_pct && *life > e->raw) e->raw = *life;
+    if (e->raw <= 0) return;
+    int64_t want = (int64_t)e->raw * pct / 100;
+    if (want > 100000) want = 100000;
+    int64_t from = e->hp_pct ? e->base : e->raw;  // (a new actor has the game's own life; else ours at hp_pct)
+    int64_t to = *life + (want - from);           // (lower too: the host turned it down; never kills)
+    if (to < 1) to = 1;
+    if (to > 100000) to = 100000;
+    int32_t was = *life;
+    if (to != *life) {
+        *life = (int32_t)to;
+        ST32(e->actor + ENEMY_LIFE, (uint32_t)*life);
+    }
+    e->base = (int32_t)want;
+    e->last += *life - was;  // (moved with the life: a drop since the last frame is still counted below)
+    if (e->hp_pct != pct && (pct != 100 || e->hp_pct))
+        LOG("[coop] enemy %s %u life set to %u%%: %d (full %d -> %d)\n", e->name, e->hash, pct, *life, e->raw, e->base);
+    e->hp_pct = pct;
 }
 
 static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
@@ -986,6 +1112,7 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         if (life > e->base && life <= 100000) {
             if (e->base) LOG("[coop] enemy %s %u full life %d -> %d\n", e->name, e->hash, e->base, life);
             e->base = e->last = life;
+            e->raw = life, e->hp_pct = 0;  // (ENEMYHP) the game's own full life: raised again below
         }
         uint32_t remote = coop_net_remote_damage(e->hash);
         // Back from 0 to life (reference: a Stal enemy that gets up): a new life, both totals count from now. Kept, the
@@ -994,6 +1121,20 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             e->own_base = e->own, e->remote_base = remote, e->base = life;
             e->pend = 0, e->inject_ns = 0;
             LOG("[coop] enemy %s %u got up again: life %d (a new life: earlier damage no longer counts)\n", e->name, e->hash, life);
+            // (ENEMYHP) the new life is the game's own: raised again below, the same way in every game. (The PC keeps the
+            // old raised base and the game's life; with two phones the runner's copy then died at the game's own life.)
+            e->last = life, e->hp_pct = 0;
+            if (life > e->raw) e->raw = life;
+        }
+        // (ENEMYHP) more life with more players (enemy_hp_scale); not while a new copy of a run-time enemy settles
+        if (!(e->spawned && !e->native && now - e->born_ns < 1500000000ull)) enemy_hp_scale(e, &life);
+        if (!e->mine && hitkind_on()) {  // (HITKIND) a hit in the receiver of a copy the other game runs: kept
+            uint64_t hr = LD64(e->actor + ENEMY_RECEIVER);
+            if (in_window(hr) && (int32_t)LD32(hr + 0x44) > 0 && LD32(hr + 0x54) < 32) {
+                uint32_t pw = LD32(hr + 0x7c);
+                e->hk_kind = (uint8_t)LD32(hr + 0x54), e->hk_pow = (uint8_t)(pw > 31 ? 31 : pw);
+                e->hk_seen_ns = now;
+            }
         }
         if (life < e->last) {  // (a drop: first the point of the injected hit, the rest is our player's damage)
             int32_t drop = e->last - life, theirs = drop < e->pend ? drop : e->pend;
@@ -1009,6 +1150,11 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
                 }
                 LOG("[coop] enemy %s %u hit here: life %d -> %d (own damage %u%s)\n", e->name, e->hash, e->last, life, e->own,
                     theirs ? ", the other player's hit in the same frame" : "");
+                if (!e->mine && e->hk_seen_ns && now - e->hk_seen_ns < 150000000ull && hitkind_on()) {
+                    e->hk_send_ns = now;
+                    LOG("[coop] enemy %s %u: our hit was kind %u power %u: sent (HITKIND)\n", e->name, e->hash, e->hk_kind,
+                        e->hk_pow);
+                }
             }
         }
         e->last = life;
@@ -1048,12 +1194,17 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             // and lost, or counted twice; now only that one point is ever in doubt (pend). Not applied after 0.3 s (a
             // state that ignores hits): the point is written too. The follower's copy has no AI to react.
             if (life - e->pend > target && e->mine && remote > e->applied_remote && inject_on()) {
+                int hk_kind = 15, hk_pow = 2;
+                bool hk = enemy_their_hit(e, &hk_kind, &hk_pow);
                 ST32(e->actor + ENEMY_LIFE, (uint32_t)(target + 1));
-                enemy_inject(e, 1, 15);
+                if (hk) enemy_inject_as(e, 1, hk_kind, hk_pow);
+                else enemy_inject(e, 1, 15);
                 e->inject_ns = now, e->pend = 1;
                 e->last = (int32_t)target + 1;
                 LOG("[coop] enemy %s %u hit by the other player: life %d -> %lld as a hit (their damage %u)\n", e->name,
                     e->hash, life, (long long)target, remote);
+                if (hk) LOG("[coop] enemy %s %u: their hit replayed as kind %d power %d (HITKIND)\n", e->name, e->hash, hk_kind,
+                            hk_pow);
             } else if (e->pend && life == target + 1 && now - e->inject_ns < 300000000ull) {
                 // (waiting for the game to apply the hit)
             } else {

@@ -25,7 +25,7 @@ PRELUDE = r'''
 #include <sys/mman.h>
 #include <unistd.h>
 
-#define ENV(s) (getenv(s) != NULL)
+#define ENV(s) getenv(s)  // (as runtime/hle.h: the value, or NULL)
 #define LOG(...) ((void)(0 && printf(__VA_ARGS__)))
 #define RT_ON_RESET(name) static void name(void)
 
@@ -40,6 +40,7 @@ static uint64_t frame = 100, scene = 100;
 
 bool framepace_on_title(void) { return title; }
 bool framepace_in_menu(void) { return menu; }
+bool framepace_menu_screens_only(void) { return false; }  // (an item popup: not tested here)
 bool framepace_on(void) { return true; }
 int framepace_target(void) { return 30; }
 int fps_mode_now(void) { return 1; }
@@ -669,12 +670,20 @@ int main(int argc, char **argv) {
     init_f_defaults(f, base * 1.25f); f[19] = -574.0f; f[23] = 320.0f;
     assert(run_cbuf(f, sizeof f, &target));
     eqf(copied[19], -574.0f - 160.0f);
+    /* Y-flipped loading-screen text (f[5] < 0, 16:9 layout camera): x row must narrow by g */
+    init_f_defaults(f, -base); f[15] = 2.0f; f[3] = 0.5f;
+    assert(run_cbuf(f, 64, &target));
+    eqf(copied[0], 1.0f / 1.25f); eqf(copied[3], 0.5f / 1.25f);
     menu = true; widescreen_map_seen();
-    g_settings.center_world_map = true; assert(!widescreen_cropped());
+    assert(!widescreen_cropped());
     target.width = 1920; target.height = 1080; pass_w = 2400; pass_h = 1080; vp_sx = 1.25f; vp_sy = 1.0f; vp_ox = 0; vp_oy = 0;
     st.scissor[0][0] = 160; st.scissor[0][1] = 100; st.scissor[0][2] = 1600; st.scissor[0][3] = 880;
     sr = run_scissor_blocks();
     assert(sr.offset.x == 200 && sr.extent.width == 2000);
+    /* Center world map at 16:9 on a wide screen (#620): the present crops to the middle 16:9 part, the clips not spread */
+    g_settings.center_world_map = true; assert(widescreen_cropped());
+    sr = run_scissor_blocks();
+    assert(sr.offset.x == 400 && sr.extent.width == 1600);
     g_settings.center_world_map = false;
 
     /* 4j. draw_() narrow tall_ui viewport bypass & g_wide_backdrop scale-divergence check */
@@ -870,7 +879,7 @@ int main(int argc, char **argv) {
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--wsl', action='store_true')
-    parser.add_argument('--negative-control', choices=['camera', 'ui', 'anchor', 'map', 'center_map', 'crop', 'band', 'crop_title', 'oob_guard', 'tall_ui', 'backdrop', 'fovy'])
+    parser.add_argument('--negative-control', choices=['camera', 'ui', 'anchor', 'map', 'center_map', 'crop', 'band', 'crop_title', 'oob_guard', 'tall_ui', 'backdrop', 'fovy', 'loading_yflip'])
     args = parser.parse_args()
 
     out_scale_src = (ROOT / 'runtime/nvn/output_scale.c').read_text(encoding='utf-8')
@@ -940,9 +949,9 @@ def main():
         assert old in source
         source = source.replace(old, 'if (vert_plus) { /* negative control */ }', 1)
     elif args.negative_control == 'center_map':
-        old = 'g_settings.center_world_map && wide < 0.999f'
+        old = '(widescreen_center_map() && widescreen_map_open(wide))'
         assert old in source
-        source = source.replace(old, 'g_settings.center_world_map && wide < 0.5f', 1)
+        source = source.replace(old, '(widescreen_center_map() && wide > 1.001f && widescreen_map_open(wide))', 1)
     elif args.negative_control == 'crop':
         old = 'crop[3] = (float)shape, crop[1] = (1.0f - crop[3]) * 0.5f;'
         assert old in source
@@ -971,6 +980,10 @@ def main():
         old = 'if (!widescreen_allowed() || !shape_vert_plus(shape)) return orig_s0;'
         assert old in source
         source = source.replace(old, 'return orig_s0;', 1)
+    elif args.negative_control == 'loading_yflip':
+        old = 'else if (f[15] > 1.0f && g > 1.001f && f[0] > 0 && fabsf(a - 16.0f / 9.0f) < 0.01f)'
+        assert old in source
+        source = source.replace(old, 'else if (f[15] > 1.0f && g > 1.001f && f[0] > 0 && fabsf(f[5] / f[0] - 16.0f / 9.0f) < 0.01f)', 1)
 
     with tempfile.TemporaryDirectory(prefix='fullscreen-narrow-') as directory:
         binary = Path(directory) / 'test'

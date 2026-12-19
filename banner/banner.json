@@ -1,7 +1,7 @@
 {
-  "enabled": false,
-  "image": "coop-mode-coming-soon.png",
+  "enabled": true,
+  "image": "happy-holidays-2026.png",
   "link": "https://github.com/mamcjr/BOTWRecompAndroid",
-  "start": "2026-11-13",
-  "end": "2026-12-31"
+  "start": "2026-12-17",
+  "end": "2027-01-06"
 }

@@ -10,8 +10,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET="${1:-arm64-apple-macos26.0}"
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
 INC=(-I"$ROOT/runtime" -I"$ROOT/runtime/nvn" -I"$ROOT/third_party/imgui" -I"$ROOT/third_party/imgui/backends"
-     -I"$ROOT/third_party/smaa/Textures" -I/opt/homebrew/opt/sdl3/include -I/opt/homebrew/opt/ffmpeg/include
-     -isysroot "$SDK")
+     -I"$ROOT/third_party/smaa/Textures" -I"$ROOT/third_party/lzma" -I/opt/homebrew/opt/sdl3/include
+     -I/opt/homebrew/opt/ffmpeg/include -isysroot "$SDK")
 CFLAGS=(-target "$TARGET" -std=gnu11 -fsyntax-only -Wno-unused-function -Wno-format -Wno-deprecated-declarations)
 CXXFLAGS=(-target "$TARGET" -x objective-c++ -std=c++17 -fsyntax-only -Wno-unused-function -Wno-format
           -Wno-deprecated-declarations -fobjc-arc)

@@ -21,8 +21,8 @@ android {
         applicationId = "com.botwrecomp.android"
         minSdk = 30
         targetSdk = 36
-        versionCode = 62
-        versionName = "0.6.4-beta"
+        versionCode = 68
+        versionName = "0.8.2-beta"
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -30,6 +30,26 @@ android {
             cmake {
                 arguments += "-DBOTW_GEN_DIR=${gen.get().asFile.resolve("inc").absolutePath.replace('\\', '/')}"
             }
+        }
+    }
+
+    // Two packages of the same app, both in every release (#684): "standard" (com.botwrecomp.android) and "antutu", under
+    // AnTuTu's package name - some systems (HyperOS on a POCO X8 Pro, Dimensity / Mali-G720) keep a known benchmark's
+    // GPU clocks higher, 45 -> 60 fps there. The antutu one is a separate app with its own data folder
+    // (Android/data/com.antutu.ABenchMark/files) and can't be installed next to the real AnTuTu.
+    // gradlew assembleRelease builds both: app/build/outputs/apk/{standard,antutu}/release/
+    flavorDimensions += "package"
+    productFlavors {
+        create("standard") {
+            dimension = "package"
+            applicationId = "com.botwrecomp.android"
+            manifestPlaceholders["appLabel"] = "BOTWRecompAndroid"
+        }
+        create("antutu") {
+            dimension = "package"
+            applicationId = "com.antutu.ABenchMark"
+            versionNameSuffix = "-antutu"
+            manifestPlaceholders["appLabel"] = "BOTWRecompAndroid (AnTuTu)"
         }
     }
 
@@ -86,6 +106,28 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+// The launcher shortcuts (res/xml/shortcuts.xml) name their own package, and the launcher takes targetPackage as plain
+// text (a @string there stays "@2130837504"): written per build from src/main/shortcuts.xml with its package (#684)
+abstract class ShortcutsXml : DefaultTask() {
+    @get:InputFile abstract val template: RegularFileProperty
+    @get:Input abstract val appId: Property<String>
+    @get:OutputDirectory abstract val resDir: DirectoryProperty
+    @TaskAction fun write() {
+        val out = resDir.get().asFile.resolve("xml/shortcuts.xml")
+        out.parentFile.mkdirs()
+        out.writeText(template.get().asFile.readText().replace("@APPLICATION_ID@", appId.get()))
+    }
+}
+androidComponents {
+    onVariants { v ->
+        val t = tasks.register<ShortcutsXml>("write${v.name.replaceFirstChar { it.uppercase() }}Shortcuts") {
+            template.set(file("src/main/shortcuts.xml"))
+            appId.set(v.applicationId)
+        }
+        v.sources.res?.addGeneratedSourceDirectory(t, ShortcutsXml::resDir)
     }
 }
 

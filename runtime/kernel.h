@@ -51,7 +51,9 @@ struct KThread {
     int lock_core;         // (core0_held) whose turn it holds: 0, or 1-3 with LARECOMP_CORE_LOCKS
     KThread *core0_next;   // a core's runnable queue (c0_m)
     int hle_depth;         // kernel.c kernel_hle_enter: host functions the game has called and not returned from
-    bool turn_owed;        // ... and a wait ended inside it: its core's turn is taken back on the way out
+    bool turn_owed;        // ... and a wait ended inside one: its core's turn is taken back on the way out
+    int turn_inh;           // kernel.c turn_inherit: a priority taken from a thread waiting for this one's mutex (0: none)
+    bool turn_yield;       // kernel.c: a thread of higher priority waits for this one's core (c0_m; read atomically)
 #endif
 };
 

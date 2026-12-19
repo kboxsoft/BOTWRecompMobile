@@ -1,6 +1,7 @@
 // Vulkan device, window, swapchain and presentation (counterpart of the window/present half of metal.m).
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#include <ctype.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -8,6 +9,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __ANDROID__
+#include <pthread.h>
+#include <sys/resource.h>
 #include <android/native_window.h>
 #include <dlfcn.h>
 #include <sys/system_properties.h>
@@ -25,7 +28,29 @@
 #include "../output_scale.h"
 #include "../renderer.h"
 
+static size_t g_pcache_loaded_bytes;  // (the pipeline cache file read at start: the autosave's first size to grow from)
+
 VkG g_vk;
+#ifdef __ANDROID__
+// (2026-12-11, from LASRecompAndroid 94a33fe8 / Swap2-Native) The pipeline cache, one file per driver:
+// cache/vk_pipelines-<driverVersion>-<cache UUID>.bin. One file for all threw the whole cache away each time the player
+// switched between a driver of their own (Settings > Video > Driver) and the system's: the other driver's file was
+// read, refused, then overwritten. "-fp0": compiled with the host's FPCR (vk_fp_host below); the old single file may hold
+// pipelines compiled with the game's flush-to-zero, so it is not read, only removed after this driver's first save.
+static char pcache_path[96];
+static const char *pcache_file(void) {
+    if (!pcache_path[0]) {
+        const uint8_t *u = g_vk.props.pipelineCacheUUID;
+        snprintf(pcache_path, sizeof pcache_path, "cache/vk_pipelines-%08x-%02x%02x%02x%02x%02x%02x%02x%02x-fp0.bin",
+                 g_vk.props.driverVersion, u[0], u[1], u[2], u[3], u[12], u[13], u[14], u[15]);
+    }
+    return pcache_path;
+}
+const char *vk_pipeline_cache_file(void) { return pcache_file(); }
+#define PCACHE_FILE pcache_file()
+#else
+#define PCACHE_FILE "cache/vk_pipelines.bin"
+#endif
 static SDL_Window *window;
 static atomic_bool ui_ready;
 static VkDebugUtilsMessengerEXT messenger;
@@ -288,6 +313,69 @@ static VKAPI_ATTR void VKAPI_CALL eds_stencil_op(VkCommandBuffer cb, VkStencilFa
     (void)cb, (void)f, (void)a, (void)b, (void)c, (void)d;
 }
 
+#ifdef __ANDROID__
+// ================================================================== the host's FPCR on Vulkan's side
+// (2026-12-11, from LASRecompAndroid 2d4996cf / Swap2-Native) The game's code sets FPCR itself (MSR FPCR is lifted to
+// rt_set_fpcr: its SDK's threads run with flush-to-zero), it stays set through the NVN calls the game makes on its
+// threads, and Linux copies it to a thread created there. So the driver's shader compiler (in this process) ran with the
+// game's flush-to-zero: on Qualcomm's driver (891.11) pipelines compiled so give other results than the same SPIR-V
+// compiled with FPCR 0 (a lit scene ~2^12 too bright at a bloom pass, Swap2-Native). Here every pipeline and shader
+// module creation (wrapped in volk's table), vkCreateDevice, shaderc and the host threads that compile or translate run
+// with FPCR 0 and put the caller's back. LARECOMP_VK_GUEST_FPCR=1 (diagnostic): the inherited FPCR kept.
+static inline uint64_t fp_get(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
+static inline void fp_set(uint64_t v) { __asm__ volatile("msr fpcr, %0" :: "r"(v)); }
+static bool fp_guest_kept(void) {
+    static int kept = -1;
+    if (kept < 0) { const char *e = getenv("LARECOMP_VK_GUEST_FPCR"); kept = e && atoi(e) != 0; }
+    return kept;
+}
+uint64_t vk_fp_host(const char *where) {
+    uint64_t v = fp_get();
+    if (!v) return 0;
+    static atomic_int logged;
+    if (!atomic_exchange(&logged, 1))
+        LOG("[vk] %s: started with the game's FPCR 0x%llx, %s\n", where, (unsigned long long)v,
+            fp_guest_kept() ? "kept (LARECOMP_VK_GUEST_FPCR)" : "the host's (0) set");
+    if (fp_guest_kept()) return 0;
+    fp_set(0);
+    return v;
+}
+void vk_fp_put(uint64_t v) { if (v) fp_set(v); }
+void vk_fp_thread(const char *name) { (void)vk_fp_host(name); }
+
+static PFN_vkCreateGraphicsPipelines real_create_graphics;
+static PFN_vkCreateComputePipelines real_create_compute;
+static PFN_vkCreateShaderModule real_create_module;
+static VKAPI_ATTR VkResult VKAPI_CALL fp_create_graphics(VkDevice d, VkPipelineCache c, uint32_t n,
+                                                          const VkGraphicsPipelineCreateInfo *ci,
+                                                          const VkAllocationCallbacks *a, VkPipeline *p) {
+    uint64_t f = vk_fp_host("a pipeline");
+    VkResult r = real_create_graphics(d, c, n, ci, a, p);
+    vk_fp_put(f);
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL fp_create_compute(VkDevice d, VkPipelineCache c, uint32_t n,
+                                                         const VkComputePipelineCreateInfo *ci,
+                                                         const VkAllocationCallbacks *a, VkPipeline *p) {
+    uint64_t f = vk_fp_host("a pipeline");
+    VkResult r = real_create_compute(d, c, n, ci, a, p);
+    vk_fp_put(f);
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL fp_create_module(VkDevice d, const VkShaderModuleCreateInfo *ci,
+                                                        const VkAllocationCallbacks *a, VkShaderModule *m) {
+    uint64_t f = vk_fp_host("a shader module");
+    VkResult r = real_create_module(d, ci, a, m);
+    vk_fp_put(f);
+    return r;
+}
+static void fp_wrap_compiles(void) {  // (after volkLoadDevice: every caller goes through volk's pointers)
+    real_create_graphics = vkCreateGraphicsPipelines, vkCreateGraphicsPipelines = fp_create_graphics;
+    real_create_compute = vkCreateComputePipelines, vkCreateComputePipelines = fp_create_compute;
+    real_create_module = vkCreateShaderModule, vkCreateShaderModule = fp_create_module;
+}
+#endif
+
 static void compat_aliases(void) {  // (after volkLoadDevice)
     if (g_vk.api < VK_API_VERSION_1_3) {
         vkCmdBeginRendering = vkCmdBeginRenderingKHR;
@@ -514,7 +602,8 @@ static void create_device(void) {
 #define QUERY_OPTIONAL(name, feature) do { if (has_ext(ep, ne, name)) { \
         feature.pNext = optional.pNext; optional.pNext = &feature; } } while (0)
     QUERY_OPTIONAL(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, border_have);
-    QUERY_OPTIONAL(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME, divisor_have);
+    if (has_ext(ep, ne, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME) || has_ext(ep, ne, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME))
+        divisor_have.pNext = optional.pNext, optional.pNext = &divisor_have;  // (KHR or EXT: one structure, the same sType)
     QUERY_OPTIONAL(VK_EXT_DEVICE_FAULT_EXTENSION_NAME, fault_have);
     QUERY_OPTIONAL(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, maintenance5_have);
     QUERY_OPTIONAL(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME, executable_have);
@@ -562,14 +651,31 @@ static void create_device(void) {
     }
 #endif
     if (g_vk.custom_border) ext[n_ext++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME;
-    g_vk.divisor = has_ext(ep, ne, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+    {   // Instance divisors above 1 (vk_divisor.h): KHR when listed, else EXT, with feature and reported limits.
+        VkDivisorQuery dq = {.has_ext = has_ext(ep, ne, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME),
+                             .env = getenv("LARECOMP_VK_DIVISOR")};
 #ifdef __ANDROID__
-    if (g_vk.divisor && !divisor_have.vertexAttributeInstanceRateDivisor) {
-        LOG("[vk-cap] instance divisor extension disabled: vertexAttributeInstanceRateDivisor unavailable\n");
-        g_vk.divisor = false;
-    }
+        dq.has_khr = has_ext(ep, ne, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+        dq.feature_known = true;
+        dq.feature = divisor_have.vertexAttributeInstanceRateDivisor;
+        VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR pk = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR};
+        VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT pe = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        if (dq.has_khr) pk.pNext = p2.pNext, p2.pNext = &pk;
+        if (dq.has_ext) pe.pNext = p2.pNext, p2.pNext = &pe;
+        if (p2.pNext) vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
+        dq.khr_max = pk.maxVertexAttribDivisor, dq.khr_nonzero_first = pk.supportsNonZeroFirstInstance;
+        dq.ext_max = pe.maxVertexAttribDivisor;
 #endif
-    if (g_vk.divisor) ext[n_ext++] = VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
+        g_vk.divisor_caps = vk_divisor_decide(&dq);
+        g_vk.divisor = g_vk.divisor_caps.path != VK_DIVISOR_NONE;
+        LOG("[vk-cap] instance divisor: %s - %s (KHR %s, EXT %s, feature %s, max %u, non-zero firstInstance %s)\n",
+            vk_divisor_path_name(g_vk.divisor_caps.path), g_vk.divisor_caps.reason, dq.has_khr ? "listed" : "no",
+            dq.has_ext ? "listed" : "no", !dq.feature_known ? "not queried" : dq.feature ? "yes" : "no",
+            g_vk.divisor_caps.max_divisor, g_vk.divisor_caps.nonzero_first ? "yes" : "no");
+        if (g_vk.divisor_caps.path == VK_DIVISOR_KHR) ext[n_ext++] = VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
+        if (g_vk.divisor_caps.path == VK_DIVISOR_EXT) ext[n_ext++] = VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
+    }
 #ifdef __ANDROID__
     // BOTW draws points (one draw a frame) from a vertex shader that writes no PointSize: their size is undefined without
     // maintenance5, and 1 with it. Mali-G925 draws 1 pixel either way (measured). LARECOMP_NO_MAINTENANCE5=1: not asked for.
@@ -868,6 +974,7 @@ static void create_device(void) {
     b->textureCompressionBC = h->textureCompressionBC;
 #ifdef __ANDROID__
     b->textureCompressionASTC_LDR = h->textureCompressionASTC_LDR;  // (Adreno: the game's ASTC textures as they are)
+    b->textureCompressionETC2 = h->textureCompressionETC2;          // (Mali / EAC R11/RG11: LARECOMP_BC_EAC)
 #endif
     b->shaderInt64 = h->shaderInt64;
     g_vk.shader_int64 = h->shaderInt64;
@@ -949,6 +1056,19 @@ static void create_device(void) {
         : g_vk.props.limits.maxVertexInputBindings <= 16 ? "maxVertexInputBindings <= 16"
         : (dvi && *dvi) ? "LARECOMP_DYN_VI" : "driver default";
     LOG("[vk-cap] dynamic vertex input: %s (%s)\n", g_vk.dyn_vi ? "on" : "off", dvi_why);
+    // Huawei's Maleoon 910 fails the pipelines whose vertex binding numbers have gaps ("Vertex buffer binding is not
+    // continuous", VK_ERROR_OUT_OF_HOST_MEMORY), and the characters' parts drawn with them were missing (#636).
+    // A driver with 16 vertex bindings has no binding 16 (ZERO_BINDING, where unbound attributes read (0, 0, 0, 1)):
+    // MaliSX2 (MALI_MAX_VBS 16) wrote past its binding array in its release builds, and BOTW's skinned meshes came
+    // out stretched across the screen on the Mali-G68. Numbered without gaps, the zero binding takes the first free
+    // slot. LARECOMP_VB_COMPACT=1/0 overrides.
+    const char *vbc = getenv("LARECOMP_VB_COMPACT");
+    uint32_t max_vb = g_vk.props.limits.maxVertexInputBindings;
+    bool maleoon = g_vk.props.vendorID == 0x19e5, few_vb = max_vb <= ZERO_BINDING;
+    g_vk.vb_compact = !g_vk.dyn_vi && (vbc && *vbc ? atoi(vbc) != 0 : maleoon || few_vb);
+    LOG("[vk-cap] vertex bindings: %u, %s (%s)\n", max_vb, g_vk.vb_compact ? "without gaps" : "by stream",
+        g_vk.dyn_vi ? "dynamic vertex input" : vbc && *vbc ? "LARECOMP_VB_COMPACT" : maleoon ? "Maleoon"
+        : few_vb ? "binding 16 out of range" : "driver default");
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vids = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT,
         .vertexInputDynamicState = VK_TRUE};
@@ -976,10 +1096,21 @@ static void create_device(void) {
                                   .queueCount = 1, .pQueuePriorities = &prio};
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = 1,
                              .pQueueCreateInfos = &qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
+#ifdef __ANDROID__
+    g_vk.is_turnip = driver.driverID == VK_DRIVER_ID_MESA_TURNIP;
+    extern void vk_gpu_floor_before(bool turnip), vk_gpu_floor_after(void);  // (gpu_floor.c: Turnip's kernel contexts)
+    vk_gpu_floor_before(g_vk.is_turnip);
+#endif
+#ifdef __ANDROID__
+    uint64_t fpcr = vk_fp_host("vkCreateDevice");  // (the driver's threads made here inherit the FPCR)
+#endif
     VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
 #ifdef __ANDROID__
+    vk_fp_put(fpcr);
+    vk_gpu_floor_after();
     volkLoadDevice(g_vk.dev);
     compat_aliases();
+    fp_wrap_compiles();
     if (g_vk.dyn_vi && !vkCmdSetVertexInputEXT) {
         g_vk.dyn_vi = false;
         LOG("[vk-cap] dynamic vertex input disabled: vkCmdSetVertexInputEXT missing from driver\n");
@@ -1017,10 +1148,10 @@ static void create_device(void) {
         LOG("[vk-cache] disabled: no in-memory or disk pipeline cache\n");
         return;
     }
-    // pipeline cache: cache/vk_pipelines.bin (written by vk_pipeline_cache_save)
+    // pipeline cache: cache/vk_pipelines.bin (written by vk_pipeline_cache_save); Android: one file per driver
     size_t sz = 0;
     void *data = NULL;
-    FILE *fp = fopen("cache/vk_pipelines.bin", "rb");
+    FILE *fp = fopen(PCACHE_FILE, "rb");
     if (fp) {
 #ifdef __ANDROID__  // (a size cap and the public header checked: a file from another driver or a cut-off write)
         long length = -1;
@@ -1051,6 +1182,10 @@ static void create_device(void) {
         pc.initialDataSize = 0;
         VK_CHECK(vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache));
     }
+    g_pcache_loaded_bytes = sz;
+#ifdef __ANDROID__
+    LOG("[vk-cache] %s: %zu KB\n", PCACHE_FILE, sz >> 10);
+#endif
     free(data);
 }
 
@@ -1071,11 +1206,19 @@ void vk_pipeline_cache_save(void) {
     }
     if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS) {
         mkdir("cache", 0755);
-        FILE *f = fopen("cache/vk_pipelines.bin.tmp", "wb");
+        char tmp[128];
+        snprintf(tmp, sizeof tmp, "%s.tmp", PCACHE_FILE);
+        FILE *f = fopen(tmp, "wb");
         if (f) {
             bool ok = fwrite(data, 1, sz, f) == sz;
             fclose(f);
-            if (ok) { remove("cache/vk_pipelines.bin"); rename("cache/vk_pipelines.bin.tmp", "cache/vk_pipelines.bin"); }
+            if (ok) {
+                remove(PCACHE_FILE);
+                rename(tmp, PCACHE_FILE);
+#ifdef __ANDROID__
+                remove("cache/vk_pipelines.bin");  // (the old single file: this driver's own is written now)
+#endif
+            }
         }
     }
     free(data);
@@ -1083,6 +1226,10 @@ void vk_pipeline_cache_save(void) {
 
 // ================================================================== swapchain
 static bool swapchain_readback = true;  // (Android: false where the surface can't be a transfer source)
+#ifdef __ANDROID__
+static bool g_sc_fifo120;  // (the swapchain was made FIFO for Frame rate 120: made again when that changes)
+static bool want_fifo120(void) { return !getenv("LARECOMP_VK_PRESENT") && g_settings.present_fifo < 0 && fps_mode_now() == 5; }
+#endif
 static VkPresentModeKHR present_mode(void) {
     // MAILBOX by default: the game paces itself (vi.c's emulated 60 Hz vsync), and with FIFO every submission
     // queued behind the one waiting for a window image, so the game's fence waits followed the presentation engine:
@@ -1098,6 +1245,10 @@ static VkPresentModeKHR present_mode(void) {
         extern bool vk_adreno_7xx(const char *name);
         fifo = g_settings.present_fifo < 0 ? vk_adreno_7xx(g_vk.props.deviceName) : g_settings.present_fifo != 0;
     }
+    // (Frame rate 120, Automatic: FIFO - its queue holds the frame the pacer runs ahead, nvn/objects.c; with MAILBOX a
+    // frame queued is replaced by the next and a late one shows late)
+    g_sc_fifo120 = !e && g_settings.present_fifo < 0 && fps_mode_now() == 5;
+    if (g_sc_fifo120) fifo = true;
 #endif
     VkPresentModeKHR want = fifo ? VK_PRESENT_MODE_FIFO_KHR
                           : !e || !strcmp(e, "mailbox") ? VK_PRESENT_MODE_MAILBOX_KHR
@@ -1116,9 +1267,62 @@ static bool surface_lost;  // (android_surface_ready makes the surface and swapc
 
 // The surface went away under a swapchain being made (back from the background with the new window at the old one's
 // address, so it looked unchanged: issue #108's FATAL): no swapchain now; the next frame makes the surface again.
+// Pre-rotation (default on Mali; LARECOMP_PREROTATE=0 / 1): the surface is the panel's portrait one turned a quarter
+// (transform 90 / 270), and an unturned landscape swapchain is turned by the compositor - on some Mali phones as GPU
+// (CLIENT) composition every frame. With it the window images are portrait, made with that transform (scanned out as
+// they are); everything draws as before into landscape images of their own (g_vk.sc_images / sc_views, sc_extent),
+// turned into the window image at the frame's end (exec.c vk_present_rotate).
+static bool prerot;
+static int prerot_mode;  // (present.vert: 1 / 2)
+static VkExtent2D prerot_ext;
+static VkImage prerot_img[VK_MAX_SWAP_IMAGES];
+static VkImageView prerot_view[VK_MAX_SWAP_IMAGES];
+static VmaAllocation prerot_mem[VK_MAX_SWAP_IMAGES];
+static uint32_t prerot_n;
+
+static void prerot_release(void) {  // (after g_vk.sc_views are destroyed: the landscape images and the window images' views)
+    for (uint32_t i = 0; i < prerot_n; i++) {
+        vk_rp_forget_view(prerot_view[i]);
+        vkDestroyImageView(g_vk.dev, prerot_view[i], NULL);
+        vmaDestroyImage(g_vk.vma, g_vk.sc_images[i], prerot_mem[i]);
+    }
+    prerot_n = 0;
+}
+
+// Settings > Video > Output resolution's "Scaling to the screen: Display" (g_settings.out_display): the window images
+// at the final image's lines so the game draws its last pass and menus at that size and the display compositor scales
+// them up. LARECOMP_SWAP_H / LARECOMP_SWAP_AB / LARECOMP_SWAP_B_PREROTATE for in-run tests.
+static bool swap_ab(void) {
+    static int ab = -1;
+    if (ab < 0) { const char *e = getenv("LARECOMP_SWAP_AB"); ab = e ? atoi(e) : 0; }
+    return ab > 0;
+}
+static bool swap_b_now(void) {
+    static Uint64 t0;
+    if (!t0) t0 = SDL_GetTicks() | 1;
+    if (!swap_ab()) return true;
+    return (SDL_GetTicks() - t0) / 1000 / (Uint64)atoi(getenv("LARECOMP_SWAP_AB")) % 2 == 1;
+}
+static int swap_lines(int screen_h) {
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("LARECOMP_SWAP_H"); env = e ? atoi(e) : 0; }
+    if (env > 0) return env;
+    if (!g_settings.out_display) return 0;
+    extern bool vk_low_ram(void);
+    int lines = g_settings.out_lines == OUT_AUTO ? (vk_low_ram() ? 720 : 1080) : g_settings.out_lines;
+    return lines > 0 && lines < screen_h ? lines : 0;
+}
+static void swap_size(int *w, int *h) {
+    int th = swap_lines(*h);
+    if (th <= 0 || th >= *h || !swap_b_now()) return;
+    *w = (int)((int64_t)*w * th / *h) & ~1;
+    *h = th;
+}
+
 static void swapchain_surface_lost(VkSwapchainKHR old) {
     LOG("[vk] window surface lost while making the swapchain: made again at the next frame\n");
     for (uint32_t i = 0; i < g_vk.sc_count; i++) vk_rp_forget_view(g_vk.sc_views[i]), vkDestroyImageView(g_vk.dev, g_vk.sc_views[i], NULL);
+    prerot_release();
     g_vk.sc_count = 0;
     if (old) vkDestroySwapchainKHR(g_vk.dev, old, NULL);
     g_vk.swapchain = VK_NULL_HANDLE;
@@ -1138,10 +1342,26 @@ static void create_swapchain(void) {
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
 #ifdef __ANDROID__
+    swap_size(&w, &h);
     // The surface reports the panel's own (portrait) orientation; the window is landscape: images of the window's
-    // size, turned by the compositor (pre-rotation in the app would spare it that: docs/las/ANDROID-PORT.md, Fase 3)
+    // size, turned by the compositor (or pre-rotated on Mali below)
     VkExtent2D ext = {(uint32_t)w, (uint32_t)h};
     VkSurfaceTransformFlagBitsKHR transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    VkExtent2D real_ext = ext;
+    const char *pre_e = getenv("LARECOMP_PREROTATE");
+    bool pre_want = pre_e ? atoi(pre_e) != 0 : g_vk.props.vendorID == 0x13B5;
+    const char *pre_b = getenv("LARECOMP_SWAP_B_PREROTATE");
+    if (pre_b && swap_b_now()) pre_want = atoi(pre_b) != 0;
+    if (swap_ab()) LOG("[vk] swapchain A/B: %s\n", swap_b_now() ? "B" : "A");
+    prerot = pre_want && (caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
+                          caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR);
+    if (prerot) {
+        transform = caps.currentTransform;
+        real_ext = (VkExtent2D){ext.height, ext.width};
+        prerot_mode = transform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ? 2 : 1;
+        if (env_on("LARECOMP_PREROTATE_FLIP")) prerot_mode ^= 3;
+        prerot_ext = real_ext;
+    }
     LOG("[vk] swapchain: surface %ux%u transform %#x, window %dx%d, present mode %d, images %u-%u\n", caps.currentExtent.width,
         caps.currentExtent.height, caps.currentTransform, w, h, present_mode(), caps.minImageCount, caps.maxImageCount);
 #else
@@ -1193,7 +1413,11 @@ static void create_swapchain(void) {
     VkSwapchainKHR old = g_vk.swapchain;
     VkSwapchainCreateInfoKHR ci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = g_vk.surface, .minImageCount = count,
+#ifdef __ANDROID__
+        .imageFormat = sf.format, .imageColorSpace = sf.colorSpace, .imageExtent = real_ext, .imageArrayLayers = 1,
+#else
         .imageFormat = sf.format, .imageColorSpace = sf.colorSpace, .imageExtent = ext, .imageArrayLayers = 1,
+#endif
         .imageUsage = usage,
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = transform,
         .compositeAlpha = alpha, .presentMode = present_mode(), .clipped = VK_TRUE,
@@ -1206,6 +1430,9 @@ static void create_swapchain(void) {
     VK_CHECK(vkCreateSwapchainKHR(g_vk.dev, &ci, NULL, &g_vk.swapchain));
 #endif
     for (uint32_t i = 0; i < g_vk.sc_count; i++) vk_rp_forget_view(g_vk.sc_views[i]), vkDestroyImageView(g_vk.dev, g_vk.sc_views[i], NULL);
+#ifdef __ANDROID__
+    prerot_release();
+#endif
     if (old) vkDestroySwapchainKHR(g_vk.dev, old, NULL);
     g_vk.sc_format = sf.format;
     g_vk.sc_extent = ext;
@@ -1214,6 +1441,25 @@ static void create_swapchain(void) {
     if (g_vk.sc_count > VK_MAX_SWAP_IMAGES)
         FATAL("Driver created %u swapchain images; renderer supports at most %d.\n", g_vk.sc_count, VK_MAX_SWAP_IMAGES);
     VK_CHECK(vkGetSwapchainImagesKHR(g_vk.dev, g_vk.swapchain, &g_vk.sc_count, g_vk.sc_images));
+    if (prerot) {
+        for (uint32_t i = 0; i < g_vk.sc_count; i++) {
+            prerot_img[i] = g_vk.sc_images[i];
+            VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = prerot_img[i],
+                                        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = sf.format,
+                                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            VK_CHECK(vkCreateImageView(g_vk.dev, &vi, NULL, &prerot_view[i]));
+            VkImageCreateInfo ci2 = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = sf.format,
+                                     .extent = {ext.width, ext.height, 1}, .mipLevels = 1, .arrayLayers = 1,
+                                     .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                     .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+            VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+            VK_CHECK(vmaCreateImage(g_vk.vma, &ci2, &ai, &g_vk.sc_images[i], &prerot_mem[i], NULL));
+        }
+        prerot_n = g_vk.sc_count;
+        LOG("[vk] pre-rotation: window images %ux%u (transform %#x, turn %d), drawn at %ux%u\n", real_ext.width,
+            real_ext.height, transform, prerot_mode, ext.width, ext.height);
+    }
 #else
     g_vk.sc_count = VK_MAX_SWAP_IMAGES;
     vkGetSwapchainImagesKHR(g_vk.dev, g_vk.swapchain, &g_vk.sc_count, g_vk.sc_images);
@@ -1301,6 +1547,9 @@ static void android_frame_rate(struct ANativeWindow *aw) {
     static struct ANativeWindow *asked_aw;
     static float asked = -1;
     float want = fps_mode_now() == 4 && vk_between_target() != 30 ? (float)vk_between_target() : 0.0f;
+    // (Frame rate 120: the screen's 120 Hz - HyperOS keeps a game at 60 Hz until it asks, and FIFO then held the frames
+    // to 60; hle/framepace.c framepace_120_ok offers 120 only where the screen has it)
+    if (fps_mode_now() == 5) want = 120.0f;
     bool fg = false;
     {   // Frame generation on: room on the screen for the frames it makes - the chosen frame rate times its multiplier
         // (60 fps x 2: 120 Hz). Android leaves a game at 60 Hz unless asked, and then a 40-50 fps game left no refresh
@@ -1309,8 +1558,7 @@ static void android_frame_rate(struct ANativeWindow *aw) {
         extern int vk_fg_status(const char **why);
         int st = vk_fg_status(NULL);  // (1 generating, 2 waiting, 3 no room; 0 off, -1 unavailable)
         if (st > 0) {
-            int m = fps_mode_now();
-            int base = m == 1 ? 30 : m == 3 ? 20 : m == 4 ? vk_between_fps() : 60;
+            int base = fps_mode_fps();  // (120 x 2 fits no phone screen: none generated, the menu says so)
             int mult = g_settings.lsfg_mult < 2 ? 2 : g_settings.lsfg_mult > 4 ? 4 : g_settings.lsfg_mult;
             want = (float)(base * mult), fg = true;
         }
@@ -1339,10 +1587,16 @@ static bool android_surface_ready(void) {  // false: no window to draw into now
     struct ANativeWindow *aw = android_window();
     if (!aw) { surface_lost = true; return false; }
     android_frame_rate(aw);
+    if (aw == surface_aw && !surface_lost && g_vk.swapchain && want_fifo120() != g_sc_fifo120) {
+        LOG("[vk] Frame rate 120 %s: the swapchain made again (%s)\n", want_fifo120() ? "on" : "off",
+            want_fifo120() ? "FIFO" : "the usual present mode");
+        recreate_swapchain();
+    }
     if (aw == surface_aw && !surface_lost) return true;
     WdMark wd_mark = vk_wd_enter(WD_R_SWAPCHAIN, 1);  // (freeze watchdog)
     vkDeviceWaitIdle(g_vk.dev);
     for (uint32_t i = 0; i < g_vk.sc_count; i++) vk_rp_forget_view(g_vk.sc_views[i]), vkDestroyImageView(g_vk.dev, g_vk.sc_views[i], NULL);
+    prerot_release();
     g_vk.sc_count = 0;
     if (g_vk.swapchain) vkDestroySwapchainKHR(g_vk.dev, g_vk.swapchain, NULL);
     g_vk.swapchain = VK_NULL_HANDLE;
@@ -1382,21 +1636,43 @@ static void image_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, V
     vkCmdPipelineBarrier2(cb, &di);
 }
 
-typedef struct { uint32_t image; VkSemaphore acquired; bool ok; } Frame;
+typedef struct {
+    uint32_t image;
+    VkSemaphore acquired;
+    bool ok;
+#ifdef __ANDROID__
+    BenchPresentStages stages;
+#endif
+} Frame;
 static Frame cur_frame;
 void vk_frame_end(const char *shot_path);
 
 // Acquire the next window image and begin rendering into it (cleared to `clear`). Returns false when there is
 // nothing to draw into (minimised window).
-bool vk_frame_begin(const float clear[4]) {
+static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
     cur_frame.ok = false;
+#ifdef __ANDROID__
+    BenchPresentStages *s = &cur_frame.stages;
+    s->render = render_start;
+#else
+    (void)render_start;
+#endif
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
     if (!w || !h) return false;  // minimised
 #ifdef __ANDROID__
     if (!android_surface_ready()) return false;
+    int sw = w, sh = h;
+    swap_size(&sw, &sh);  // (out_display / LARECOMP_SWAP_H: the window images' own size)
+    static bool b_was;
+    bool b_flip = false;
+    if (swap_ab()) { bool b = swap_b_now(); b_flip = b != b_was; b_was = b; }
+#else
+    int sw = w, sh = h;
+    bool b_flip = false;
 #endif
-    if (!g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height) recreate_swapchain();
+    if (!g_vk.swapchain || b_flip || (uint32_t)sw != g_vk.sc_extent.width || (uint32_t)sh != g_vk.sc_extent.height)
+        recreate_swapchain();
     if (!g_vk.swapchain) return false;
     static int trace = -1;
     if (trace < 0) trace = getenv("LARECOMP_VK_TRACE") != NULL;
@@ -1406,9 +1682,11 @@ bool vk_frame_begin(const float clear[4]) {
 #ifdef __ANDROID__
     bool timing = vk_timing_trace_on();
     uint64_t trace_start = timing ? SDL_GetTicksNS() : 0;
+    if (render_start) s->slot = plat_now_ns();
 #endif
     vk_wait_seq(slot_seq[slot]);
 #ifdef __ANDROID__
+    if (render_start) s->slot_ready = plat_now_ns();
     if (timing) vk_timing_trace_wait(VK_TIMING_SLOT, SDL_GetTicksNS() - trace_start);
     trace_start = timing ? SDL_GetTicksNS() : 0;
 #endif
@@ -1418,9 +1696,11 @@ bool vk_frame_begin(const float clear[4]) {
     const uint64_t acquire_ns = 1000000000ull;
 #ifdef __ANDROID__
     WdMark wd_mark = vk_wd_enter(WD_R_ACQUIRE, 0);  // (freeze watchdog)
+    if (render_start) s->acquire = plat_now_ns();
 #endif
     VkResult r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, acquire_ns, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
 #ifdef __ANDROID__
+    if (render_start) s->acquired = plat_now_ns();
     vk_wd_leave(wd_mark);
 #endif
     if (r == VK_TIMEOUT || r == VK_NOT_READY) {
@@ -1432,6 +1712,7 @@ bool vk_frame_begin(const float clear[4]) {
         recreate_swapchain();
         if (!g_vk.swapchain) return false;
 #ifdef __ANDROID__
+        s->render = 0;  // A retry would combine multiple acquires with swapchain reconstruction.
         wd_mark = vk_wd_enter(WD_R_ACQUIRE, 1);
 #endif
         r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, acquire_ns, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
@@ -1456,6 +1737,9 @@ bool vk_frame_begin(const float clear[4]) {
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_vk.sc_extent}, .layerCount = 1,
                           .colorAttachmentCount = 1, .pColorAttachments = &ca};
     if (!vk_begin_rendering(cb, &ri, &g_vk.sc_format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) {
+#ifdef __ANDROID__
+        s->render = 0;
+#endif
         cur_frame.ok = true;
         vk_frame_end(NULL);
         return false;
@@ -1466,6 +1750,10 @@ bool vk_frame_begin(const float clear[4]) {
     vkCmdSetScissor(cb, 0, 1, &sc);
     cur_frame.ok = true;
     return true;
+}
+
+bool vk_frame_begin(const float clear[4]) {
+    return frame_begin_timed(clear, 0);
 }
 
 // Passes of their own between vk_frame_begin and vk_frame_end (exec.c post passes): end the window image's
@@ -1591,11 +1879,38 @@ void vk_frame_end(const char *shot_path) {
     vk_end_rendering(cb);
     VkSpan shot = {0};
     if (shot_path) save_window_image(cb, &shot);
-    image_barrier(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     uint32_t img = cur_frame.image;
+#ifdef __ANDROID__
+    if (prerot && img < prerot_n) {
+        image_barrier(cb, g_vk.sc_images[img], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        image_barrier(cb, prerot_img[img], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = prerot_view[img],
+                                        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+        VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, prerot_ext}, .layerCount = 1,
+                              .colorAttachmentCount = 1, .pColorAttachments = &ca};
+        vk_begin_rendering(cb, &ri, &g_vk.sc_format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
+        VkViewport vp = {0, 0, (float)prerot_ext.width, (float)prerot_ext.height, 0, 1};
+        VkRect2D sc = {{0, 0}, prerot_ext};
+        vkCmdSetViewport(cb, 0, 1, &vp);
+        vkCmdSetScissor(cb, 0, 1, &sc);
+        extern void vk_present_rotate(VkCommandBuffer cb, VkImageView src, int mode);
+        vk_present_rotate(cb, g_vk.sc_views[img], prerot_mode);
+        vk_end_rendering(cb);
+        image_barrier(cb, prerot_img[img], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    } else
+#endif
+    image_barrier(cb, g_vk.sc_images[img], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     if (!done_sem[img]) done_sem[img] = binary_semaphore();
     uint64_t seq = vk_pending_seq();
+#ifdef __ANDROID__
+    BenchPresentStages *s = cur_frame.stages.render ? &cur_frame.stages : NULL;
+    if (s) s->submit = plat_now_ns();
+#endif
     vk_submit_extra(cur_frame.acquired, done_sem[img], VK_NULL_HANDLE);
+#ifdef __ANDROID__
+    if (s) s->submitted = plat_now_ns();
+#endif
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &done_sem[img],
                            .swapchainCount = 1, .pSwapchains = &g_vk.swapchain, .pImageIndices = &img};
 #ifdef __ANDROID__
@@ -1617,8 +1932,13 @@ void vk_frame_end(const char *shot_path) {
 #endif
     VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
 #ifdef __ANDROID__
+    if (s) {
+        s->returned = plat_now_ns();
+        s->present = queued;
+    }
     vk_wd_leave(wd_mark);
-    if (g_benchmark && display_timing && r >= 0) bench_present_queue(when.presentID, present_asked);
+    if (g_benchmark && display_timing && r >= 0)
+        bench_present_queue_stages(when.presentID, present_asked, s);
     if (display_timing && r >= 0) vsync_update(queued);
     if (trace_start) vk_timing_trace_wait(VK_TIMING_PRESENT, SDL_GetTicksNS() - trace_start);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) recreate_swapchain();  // (SUBOPTIMAL: every frame of an unrotated swapchain)
@@ -1681,6 +2001,10 @@ uint64_t renderer_present_count(void) { return total_frames; }
 #endif
 uint64_t vk_frame_counter(void) { return g_frame_counter; }
 #ifdef __ANDROID__
+// A generated frame's overlay is being drawn (frame generation, below; the present's thread alone asks): the
+// performance overlay's 1% low counts the game's frames alone (ui/perf_overlay.mm)
+static bool g_drawing_generated;
+bool vk_present_generated(void) { return g_drawing_generated; }
 // For the freeze watchdog (watchdog.c): the render thread's and the game's counts of presents, plain reads
 uint64_t vk_wd_frames_done(void) { return __atomic_load_n(&total_frames, __ATOMIC_RELAXED); }
 uint64_t vk_wd_frames_asked(void) { return __atomic_load_n(&g_game_frames, __ATOMIC_RELAXED); }
@@ -1697,6 +2021,8 @@ void backend_present(NvnTexture *t);
 static void present_game_half(void) {
     extern void vk_pace_frame(void);
     vk_pace_frame();  // (exec.c: the game's 30 fps mode when frames don't fit 60)
+    extern void vk_gpu_floor_frame(uint64_t frame);  // (gpu_floor.c: the GPU clock floor's policy)
+    vk_gpu_floor_frame(renderer_present_count());
     extern void input_frame(uint64_t frame);
     input_frame(renderer_present_count());
     static long slow_ms = -1;
@@ -1731,6 +2057,9 @@ void backend_represent(void) {
 #ifdef __ANDROID__
 void vk_present_now(NvnTexture *t, uint64_t asked) {  // (the window's half of backend_present; asked: when the game's
     present_asked = asked;                              // thread handed it over)
+    // Intermediate generated frames do not have a one-to-one mapping to game handoffs.
+    uint64_t render_start = g_benchmark && display_timing && asked && !g_settings.lsfg && bench_present_stages_on()
+                            ? plat_now_ns() : 0;
 #else
 void backend_present(NvnTexture *t) {
 #endif
@@ -1739,6 +2068,10 @@ void backend_present(NvnTexture *t) {
     b->presented = true;
     vk_end_pass();
 #ifdef __ANDROID__
+    {
+        extern void tex_check_kick(void);
+        tex_check_kick();
+    }
     vk_bc_shadows_resolve(NULL, NULL, NULL, 0);  // (BC textures drawn into: decoded, as before anything outside a pass)
 #endif
     static const float black[4] = {0, 0, 0, 1};
@@ -1757,7 +2090,9 @@ void backend_present(NvnTexture *t) {
             if (!vk_frame_begin(black)) { ng = g; break; }
             VkCommandBuffer cb = vk_cmd();
             vk_present_draw(cb, gen[g], fg_place.vx, fg_place.vy, fg_place.vw, fg_place.vh, fg_place.pv);
+            g_drawing_generated = true;
             menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
+            g_drawing_generated = false;
             g_present_at = g ? base + (uint64_t)g * hold : 0;
             vk_frame_end(NULL);
         }
@@ -1765,7 +2100,11 @@ void backend_present(NvnTexture *t) {
     }
 #endif
     uint64_t t0 = SDL_GetTicksNS();
+#ifdef __ANDROID__
+    bool have = frame_begin_timed(black, render_start);
+#else
     bool have = vk_frame_begin(black);
+#endif
     uint64_t nd = SDL_GetTicksNS() - t0;
     if (nd > 30000000) {
         static int warned;
@@ -1800,7 +2139,18 @@ void backend_present(NvnTexture *t) {
                 LOG("[widescreen] frame %llu: window %.0f x %.0f\n", (unsigned long long)total_frames, dw, dh);
             last_dw = dw, last_dh = dh;
         }
+#ifdef __ANDROID__
+        // (out_display / LARECOMP_SWAP_H: the game's sizes from the window's own, as without it - only where the image
+        // goes is scaled into the smaller window images)
+        int win_w = 0, win_h = 0;
+        SDL_GetWindowSizeInPixels(window, &win_w, &win_h);
+        double swap_k = win_h > 0 && dh < win_h ? dh / win_h : 1;
+        output_scale(swap_k < 1 ? win_w : dw, swap_k < 1 ? win_h : dh, widescreen_allowed(), SDL_GetTicksNS() / 1e9,
+                     vk_frame_gpu_ms(), &os);
+        if (swap_k < 1) os.vx *= swap_k, os.vy *= swap_k, os.vw *= swap_k, os.vh *= swap_k;
+#else
         output_scale(dw, dh, widescreen_allowed(), SDL_GetTicksNS() / 1e9, vk_frame_gpu_ms(), &os);
+#endif
 #ifdef __ANDROID__
         static int matrix_trace = -1;
         static uint64_t matrix_last;
@@ -1809,10 +2159,12 @@ void backend_present(NvnTexture *t) {
             uint64_t now = plat_now_ns();
             if (now - matrix_last >= 2000000000ull) {
                 matrix_last = now;
-                LOG("[matrix-scale] monotonic-ns %llu frame %llu res %d upscale %d aa %d aspect %d render %.0fx%.0f dynamic %.2f\n",
+                LOG("[matrix-scale] monotonic-ns %llu frame %llu res %d upscale %d aa %d aspect %d render %.0fx%.0f dynamic %.2f "
+                    "scene %.0fx%.0f shadows %d framegen %d\n",
                     (unsigned long long)now, (unsigned long long)total_frames, g_settings.res_mode,
                     g_settings.upscaler, g_settings.antialias, g_settings.aspect,
-                    os.sx * 1920.0, os.sy * 1080.0, output_scale_dynamic_factor());
+                    os.sx * 1920.0, os.sy * 1080.0, output_scale_dynamic_factor(),
+                    os.scene_sx * 1600.0, os.scene_sy * 900.0, g_settings.shadows, g_settings.lsfg);
             }
         }
 #endif
@@ -2241,10 +2593,15 @@ const char *vk_gpu_name(void) { return g_vk.props.deviceName; }
 // resumes, before it blocks: a watch sees them even then): the game stops at its next present meanwhile
 // (nvn/objects.c nvn_background)
 void nvn_background(bool on);
+// (the times the app went to the background and came back: ui/perf_overlay.mm starts its 1% low over after each -
+// even with LARECOMP_BG_PAUSE=0, which keeps nvn_background from stopping the game. Counted on the way back too,
+// before the game goes on, so the time away is never one of its frames)
+static _Atomic unsigned g_background_count;
+unsigned vk_background_count(void) { return g_background_count; }
 static bool SDLCALL background_watch(void *user, SDL_Event *e) {
     (void)user;
-    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) nvn_background(true);
-    else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) nvn_background(false);
+    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) g_background_count++, nvn_background(true);
+    else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) g_background_count++, nvn_background(false);
     return true;
 }
 #endif
@@ -2405,6 +2762,48 @@ const char *vk_gpu_desc(void) {
     return s;
 }
 
+// For the performance overlay: a driver the user chose (files/drivers), not the system's, as its badge says it
+// ("TURNIP", "PANVK", "RADV"...; "" with the system driver), and *full as the detailed view's line says it ("Turnip
+// (Mesa)"). A Qualcomm or Arm build loaded the same way reads ADRENO / MALI; another, its driverName's first word.
+const char *vk_driver_badge(const char **full) {
+    static char b[16], f[48];
+    static bool done;
+    if (!done && g_vk.phys) {
+        done = true;
+        if (vk_driver_custom()) {
+            VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+            VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+            vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+            static const struct { VkDriverId id; const char *badge, *full; } known[] = {
+                {VK_DRIVER_ID_MESA_TURNIP, "TURNIP", "Turnip (Mesa)"},
+                {VK_DRIVER_ID_MESA_PANVK, "PANVK", "PanVK (Mesa)"},
+                {VK_DRIVER_ID_MESA_RADV, "RADV", "RADV (Mesa)"},
+                {VK_DRIVER_ID_MESA_NVK, "NVK", "NVK (Mesa)"},
+                {VK_DRIVER_ID_MESA_V3DV, "V3DV", "V3DV (Mesa)"},
+                {VK_DRIVER_ID_MESA_VENUS, "VENUS", "Venus (Mesa)"},
+                {VK_DRIVER_ID_MESA_LLVMPIPE, "LAVAPIPE", "Lavapipe (Mesa)"},
+                {VK_DRIVER_ID_QUALCOMM_PROPRIETARY, "ADRENO", "Qualcomm (custom)"},
+                {VK_DRIVER_ID_ARM_PROPRIETARY, "MALI", "Arm (custom)"},
+            };
+            for (size_t i = 0; i < sizeof known / sizeof *known && !b[0]; i++)
+                if (d.driverID == known[i].id) {
+                    snprintf(b, sizeof b, "%s", known[i].badge);
+                    snprintf(f, sizeof f, "%s", known[i].full);
+                }
+            if (!b[0]) {  // (another: its name's first word, "panfrost..." -> PANFROST)
+                int n = 0;
+                for (const char *c = d.driverName; *c && *c != ' ' && n < 10; c++)
+                    if (isalnum((unsigned char)*c)) b[n++] = (char)toupper((unsigned char)*c);
+                b[n] = 0;
+                if (!n) strcpy(b, "CUSTOM");
+                snprintf(f, sizeof f, "%.40s (custom)", d.driverName[0] ? d.driverName : "driver");
+            }
+        }
+    }
+    if (full) *full = f;
+    return b;
+}
+
 // The driver as it names itself, for the start screen's Vulkan driver section ("turnip Mesa driver - Mesa 26.3.0-devel
 // (git-a995eaeda4)"; Qualcomm's: its build and date): which build runs, whatever its package was called
 const char *vk_driver_desc(void) {
@@ -2441,6 +2840,46 @@ bool vk_driver_is_turnip(void) {
         t = d.driverID == VK_DRIVER_ID_MESA_TURNIP;
     }
     return t > 0;
+}
+
+// Arm's proprietary driver (Mali): its major revision (44 of "v1.r44p1-..."), -1 on others (exec.c cb1_opaque)
+int vk_driver_arm_major(void) {
+    static int r = -2;
+    if (r == -2) {
+        if (!g_vk.phys) return -1;
+        VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+        r = d.driverID == VK_DRIVER_ID_ARM_PROPRIETARY ? vk_arm_driver_major(d.driverInfo) : -1;
+    }
+    return r;
+}
+
+// Mesa's PanVK (a user's driver on a Mali): textures.c decodes BC on the CPU under it
+bool vk_driver_is_panvk(void) {
+    static int t = -1;
+    if (t < 0 && g_vk.phys) {
+        VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+        t = d.driverID == VK_DRIVER_ID_MESA_PANVK;
+    }
+    return t > 0;
+}
+
+// Cached single-line driver version string (driverInfo, falling back to driverName) for keying driver-specific workarounds
+const char *vk_driver_info(void) {
+    static char info[256];
+    if (!info[0] && g_vk.phys) {
+        VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        if (g_driver_props) {
+            VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+            vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+        }
+        const char *src = d.driverInfo[0] ? d.driverInfo : d.driverName[0] ? d.driverName : g_vk.props.deviceName;
+        snprintf(info, sizeof info, "%s", src && *src ? src : "unknown");
+    }
+    return info[0] ? info : "unknown";
 }
 
 // Mesa's RADV (the Xclipse builds players load: radv-xclipse): the game's memory through its exported file broke the
@@ -2513,6 +2952,81 @@ void vk_wait_ready(void) {
 }
 #endif
 
+#ifdef __ANDROID__
+// The pipeline cache to disk now and then while it grows. An app is killed rather than exited, so quick_exit_handler never
+// saves it (every start compiled every shader again: missing objects at first). The size query and the save (the driver
+// serializes the whole cache each time, 2-5 s for a cache of tens of MB) ran on this UI thread: the touch controls and the
+// window events stood still for that long, and the driver held its cache lock against the pipelines being made. They run on a
+// thread of their own at nice 10 now. A large cache (over LARECOMP_PCACHE_BIG_MB, 32) with only a little new in it waits
+// LARECOMP_PCACHE_SAVE_BIG_S (150 s, 0: no wait) between saves instead of rewriting all of it every 30 s for a few pipelines.
+// LARECOMP_PCACHE_SAVE_THREAD=0: on this thread as before. The line "[vk-cache] saved" gives the size and the ms it took.
+static pthread_mutex_t pcs_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pcs_cond = PTHREAD_COND_INITIALIZER;
+static bool pcs_req, pcs_up;
+static size_t pcs_saved;      // (the cache's size at the last read or save)
+static uint64_t pcs_saved_ms;
+static unsigned pcs_big_mb(void) {
+    const char *e = getenv("LARECOMP_PCACHE_BIG_MB");
+    return e && *e ? (unsigned)strtoul(e, NULL, 10) : 32u;
+}
+static uint64_t pcs_big_wait_ms(void) {
+    const char *e = getenv("LARECOMP_PCACHE_SAVE_BIG_S");
+    return (e && *e ? (uint64_t)strtoull(e, NULL, 10) : 150ull) * 1000ull;
+}
+static void pcs_save_if_grown(void) {
+    if (!g_vk.dev || !g_vk.pcache) return;
+    uint64_t t0 = SDL_GetTicks();
+    size_t sz = 0;
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS) return;
+    if (!pcs_saved) pcs_saved = g_pcache_loaded_bytes;
+    size_t grown = sz > pcs_saved ? sz - pcs_saved : 0;
+    if (grown <= 65536) return;
+    // (a large cache with little new in it: later, a rewrite is all of it)
+    if (pcs_saved_ms && sz >> 20 >= pcs_big_mb() && grown < (1u << 20) && t0 - pcs_saved_ms < pcs_big_wait_ms()) return;
+    vk_pipeline_cache_save();
+    pcs_saved = sz;
+    pcs_saved_ms = SDL_GetTicks();
+    LOG("[vk-cache] saved %zu KB (+%zu KB) in %llu ms (thread %d)\n", sz >> 10, grown >> 10,
+        (unsigned long long)(pcs_saved_ms - t0), (int)pcs_up);
+}
+static void *pcache_saver(void *a) {
+    (void)a;
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+    for (;;) {
+        pthread_mutex_lock(&pcs_lock);
+        while (!pcs_req) pthread_cond_wait(&pcs_cond, &pcs_lock);
+        pcs_req = false;
+        pthread_mutex_unlock(&pcs_lock);
+        pcs_save_if_grown();
+    }
+    return NULL;
+}
+static void pcache_autosave_poll(void) {
+    static uint64_t last;
+    uint64_t now = SDL_GetTicks();
+    if (!g_vk.dev || !g_vk.pcache || now - last <= 30000) return;
+    last = now;
+    static int thread_ok = -1;
+    if (thread_ok < 0) {
+        const char *e = getenv("LARECOMP_PCACHE_SAVE_THREAD");
+        thread_ok = !(e && *e && atoi(e) == 0);
+        pthread_t t;
+        if (thread_ok && pthread_create(&t, NULL, pcache_saver, NULL) == 0) {
+            pthread_detach(t);
+            pcs_up = true;
+        }
+    }
+    if (pcs_up) {
+        pthread_mutex_lock(&pcs_lock);
+        pcs_req = true;
+        pthread_cond_signal(&pcs_cond);
+        pthread_mutex_unlock(&pcs_lock);
+    } else {
+        pcs_save_if_grown();
+    }
+}
+#endif
+
 int ui_run(void) {
     ui_window_init();
     atomic_store(&ui_ready, true);
@@ -2530,7 +3044,11 @@ int ui_run(void) {
         while (SDL_WaitEventTimeout(&e, 16)) {
 #endif
 #ifdef __ANDROID__
-            if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND && g_vk.dev) vk_pipeline_cache_save();  // (may not come back)
+            if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND && g_vk.dev) {
+                extern void vk_prewarm_flush_now(void);  // (exec.c, pipeline_prewarm.inc: the learned pipeline list, if it grew)
+                vk_prewarm_flush_now();
+                vk_pipeline_cache_save();  // (may not come back)
+            }
 #endif
             if (e.type == SDL_EVENT_QUIT) {
                 LOG("window closed\n");
@@ -2552,21 +3070,7 @@ int ui_run(void) {
         input_rumble_apply();
         menu_apply_window_requests(window);
 #ifdef __ANDROID__
-        {   // the pipeline cache to disk now and then while it grows: an app is killed rather than exited, so
-            // quick_exit_handler never saves it (every start compiled every shader again: missing objects at first)
-            static uint64_t last;
-            static size_t saved;
-            uint64_t now = SDL_GetTicks();
-            if (g_vk.dev && g_vk.pcache && now - last > 30000) {
-                last = now;
-                size_t sz = 0;
-                if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) == VK_SUCCESS && sz > saved + 65536) {
-                    vk_pipeline_cache_save();
-                    saved = sz;
-                    LOG("[vk] pipeline cache saved (%zu KB)\n", sz >> 10);
-                }
-            }
-        }
+        pcache_autosave_poll();  // (the pipeline cache to disk now and then while it grows: pcache_saver below)
 #endif
     }
 }

@@ -603,7 +603,7 @@ void internet_section(bool host) {
 }
 
 // ------------------------------------------------------------------------------------------------------ PC compatibility mode
-// Join a Savage Wind Co-op 0.3.5 host by IPv4 address and room code.
+// Join a Savage Wind Co-op 0.6 host by IPv4 address and room code.
 void do_join_pc(void) {
     char name[COOP_NAME_LEN];
     if (!clean_name(name)) return say("Type a nickname first.");
@@ -631,7 +631,7 @@ void do_join_pc(void) {
 }
 
 void pc_section(void) {
-    opt_section("Play with a PC (Savage Wind Co-op 0.3.5)");  // (protocol 111: a 0.3.0 or 0.3.4 PC does not connect)
+    opt_section("Play with a PC (Savage Wind Co-op 0.6)");  // (protocol 125 or 126: a 0.5.8.2 or older PC does not connect)
     opt_text("PC address", g_pc_join, sizeof g_pc_join, "192.168.1.20:47000",
              "The IP address and port of the PC that hosts, as its Co-op menu shows them.");
     opt_text("Room code", g_pc_join_code, sizeof g_pc_join_code, "ABCDEFGH",
@@ -808,7 +808,7 @@ void room_section(void) {
     int n = coop_net_lobby(lobby, COOP_MAX_PLAYERS);
     if (n < 0) n = 0;
     bool host = coop_net_is_host();
-    bool pc = coop_net_pc_mode();  // the host uses protocol 111
+    bool pc = coop_net_pc_mode();  // the host uses protocol 125 / 126 (the PC's)
     bool mixed = coop_net_world_locked_by_pc();
     bool in_world = ses.state == COOP_SES_IN || ses.state == COOP_SES_LEAVING;
     if (in_world) session_banner(ses);
@@ -933,8 +933,9 @@ void room_section(void) {
     if (pc && !host) {
         int hp = -1, rv = -1;
         coop_net_pc_host_settings(&hp, &rv);
-        if (hp > 0 || rv > 0)
-            ui::notice("The PC host changed enemy life or what happens when a player dies. This phone does not support that, so shared enemies may die sooner and nobody can be revived.", true);
+        (void)hp;  // (its enemy life is applied here too: coop_enemies.inc ENEMYHP)
+        if (rv > 0)
+            ui::notice("The PC host changed what happens when a player dies. This phone does not support that, so nobody can be revived.", true);
     }
     ui::actions_begin();
     if (!mixed && !host && g_just_connect) {
@@ -1053,6 +1054,22 @@ void coop_menu_draw(float scale, bool in_game) {
                    "kept in the game's map data, so a save made then holds it; it is removed at the next co-op session.")) {
         g_settings.coop_map_off = !map_players;
         settings_save();
+    }
+    {   // (ENEMYHP, coop_enemies.inc) the host's choice; a guest sees the host's and can't change it
+        static const int pcts[] = {0, 25, 50, 75, 100, 150, 200};
+        static const char *const names[] = {"Off", "+25%", "+50%", "+75%", "+100%", "+150%", "+200%"};
+        const int n = (int)(sizeof pcts / sizeof *pcts);
+        bool guest = coop_net_on() && !coop_net_is_host();
+        int shown = guest && coop_net_enemy_hp() >= 0 ? coop_net_enemy_hp() : g_settings.coop_enemyhp, idx = 0;
+        for (int i = 1; i < n; i++)
+            if (abs(pcts[i] - shown) < abs(pcts[idx] - shown)) idx = i;
+        if (guest) opt_disable_next();
+        if (opt_choice("Enemy life", &idx, names, n, 2,
+                       "Shared enemies get this much more life for each player after the first (+50%: 2 players 1.5x, 4 "
+                       "players 2.5x). The host's choice is used by everyone in the room.", false) && !guest) {
+            g_settings.coop_enemyhp = pcts[idx];
+            settings_save();
+        }
     }
     opt_group_end();
 

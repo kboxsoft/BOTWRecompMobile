@@ -40,6 +40,8 @@ bool maxwell_no_local_struct;
 bool maxwell_native_half;
 bool maxwell_fast_minmax;
 bool maxwell_cb_window;
+bool maxwell_cb1_opaque;
+bool maxwell_finite_position;
 const uint8_t *maxwell_dbg_code;
 uint32_t maxwell_dbg_pc;
 int maxwell_dbg_reg;
@@ -105,6 +107,11 @@ typedef struct {
     uint32_t lmem_const_words;  // local memory words the LDL / STL at constant addresses reach (lmem_words)
     bool lmem_dynamic;          // an LDL / STL at a register's address
     uint32_t lmem_sph_bytes;    // the SPH's local memory size (graphics stages; 0: none given)
+    // (MW_PERF_IPA, fragment GLSL) what a register holds at this point of the straight-line code: 1 position w as the
+    // IPA of 0x7c gives it (gl_FragCoord.w), 2 its reciprocal (MUFU.RCP of a 1); 0 anything else. ipa_w_mark: the value
+    // the instruction being translated leaves in register ipa_w_reg (-1 none). (gu-native 1df350c1)
+    uint8_t ipa_w[256];
+    int ipa_w_reg, ipa_w_mark;
 } Ctx;
 
 // The local memory array's size in words, a power of two (its index is masked to it: lmask_). Every invocation zeroes
@@ -168,7 +175,10 @@ static const char *cbuf_ref(Ctx *c, int idx, int64_t off, const char *dyn, char 
     if (off + 16 > (int64_t)c->info->cbuf_size[idx]) c->info->cbuf_size[idx] = (uint32_t)((off + 16 + 255) & ~255);
     if (dyn) c->info->cbuf_dynamic |= 1u << idx;
     if (!dyn && idx < 18 && off >= 0 && (uint32_t)(off >> 4) + 1 > c->cbuf_need[idx]) c->cbuf_need[idx] = (uint32_t)(off >> 4) + 1;
-    if (dyn) sprintf(buf, "cbr(cb%d, (%s) + %lldu)", idx, dyn, (long long)off);
+    // (maxwell_cb1_opaque: shader.h) n * (n + 1) is even: a zero, but only at run time. In the top bit: as bit 0 a compiler
+    // sees that `idx << 2` leaves it clear and that `>> 4` drops it, and folds the pair as before
+    const char *z = dyn && idx == 1 && maxwell_cb1_opaque && c->glsl ? " + (((cb1[0][0] * (cb1[0][0] + 1u)) & 1u) << 31)" : "";
+    if (dyn) sprintf(buf, "cbr(cb%d, (%s) + %lldu%s)", idx, dyn, (long long)off, z);
     else sprintf(buf, "cb%d[%lld][%lld]", idx, (long long)(off >> 4), (long long)((off >> 2) & 3));
     return buf;
 }
@@ -331,6 +341,9 @@ static void attr_load(Ctx *c, int dst, uint32_t addr, const char *idx) {
                     char mb[16];
                     sprintf(e, "as_type<uint>(in.v%d[%d] * as_type<float>(%s))", a, comp, reg(c, c->ipa_mul, mb));
                 } else if (c->ipa_mode == 0) sprintf(e, "as_type<uint>(in.v%d[%d] * in.pos.w)", a, comp);
+                else if (c->ipa_mode == 1 && c->ipa_mul != RZ && c->key && (c->key->perf & MW_PERF_IPA) &&
+                         c->ipa_w[c->ipa_mul] == 2)  // (times w, times 1 / w: the varying as interpolated)
+                    sprintf(e, "as_type<uint>(in.v%d[%d])", a, comp);
                 else if (c->ipa_mode == 1 && c->ipa_mul != RZ) {
                     char mb[16];
                     sprintf(e, "as_type<uint>(in.v%d[%d] * in.pos.w * as_type<float>(%s))", a, comp, reg(c, c->ipa_mul, mb));
@@ -1389,6 +1402,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         attr_load(c, d, addr, NULL);
         c->ipa_mode = -1;
         if (bits(w, 51, 1) && d != RZ) sp(&c->body, "    r%d = as_type<uint>(saturate(as_type<float>(r%d)));\n", d, d);
+        else if (addr == 0x7C && mode == 0 && !idx && d != RZ && !guarded) c->ipa_w_reg = d, c->ipa_w_mark = 1;
     } else if (OPM(0xefd8000000000000ull, 0xfff8000000000000ull)) {  // LD attribute
         int n = 1 + (int)bits(w, 47, 2);
         uint32_t addr = (uint32_t)bits(w, 20, 10);
@@ -1489,6 +1503,8 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         default: fail(c, "mufu %d", fn); return;
         }
         set_reg(c, d, FRES(t, bits(w, 50, 1)));
+        if (fn == 4 && a != RZ && d != RZ && c->ipa_w[a] == 1 && !bits(w, 48, 1) && !bits(w, 46, 1) && !bits(w, 50, 1) && !guarded)
+            c->ipa_w_reg = d, c->ipa_w_mark = 2;  // (1 / gl_FragCoord.w: attr_load)
     } else if (OPM(0x5c90000000000000ull, 0xfff8000000000000ull) || OPM(0x4c90000000000000ull, 0xfff8000000000000ull) ||
                OPM(0x3890000000000000ull, 0xfef8000000000000ull)) {  // RRO: range reduction (no-op for us)
         const char *x = NA(F(B(true)), bits(w, 45, 1), bits(w, 49, 1));
@@ -1640,7 +1656,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         sprintf(t, "(%s%s + %s%s%s)", bits(w, 49, 1) ? "-" : "", R(a), bits(w, 48, 1) ? "-" : "", B(false),
                 bits(w, 43, 1) ? " + cc" : "");
         if (bits(w, 47, 1)) {
-            sp(&c->body, "    { uint s = %s%s; uint t2 = %s%s; uint res = s + t2%s; cc = (res < s) ? 1u : 0u;\n", bits(w, 49, 1) ? "-" : "",
+            sp(&c->body, "    { uint s = %s%s; uint add_b = %s%s; uint res = s + add_b%s; cc = (res < s) ? 1u : 0u;\n", bits(w, 49, 1) ? "-" : "",
                R(a), bits(w, 48, 1) ? "-" : "", B(false), bits(w, 43, 1) ? " + cc" : "");
             if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = res;\n", d); }
             sp(&c->body, "    }\n");
@@ -1701,7 +1717,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
                 B(false));
         if (bits(w, 47, 1)) {  // .CC: carry out for a following IADD.X (64-bit address math)
             c->uses_cc = true;
-            sp(&c->body, "    { uint s = %s%s << %du; uint t2 = %s%s; uint res = s + t2; cc = (res < s) ? 1u : 0u;\n",
+            sp(&c->body, "    { uint s = %s%s << %du; uint add_b = %s%s; uint res = s + add_b; cc = (res < s) ? 1u : 0u;\n",
                bits(w, 49, 1) ? "-" : "", R(a), (int)bits(w, 39, 5), bits(w, 48, 1) ? "-" : "", B(false));
             if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = res;\n", d); }
             sp(&c->body, "    }\n");
@@ -2935,6 +2951,8 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     ShaderInfo *info = c->info;
     const ShaderKey *key = c->key;
     int stage = c->stage;
+    if (stage == STAGE_FRAGMENT && key && key->emulate_linear_inputs)
+        info->linear_input_mask = c->in_attr_mask & c->noperspective_mask & ~c->flat_mask;
     Str body = {0};
     info->cbwin_mask = 0;
     if (maxwell_cb_window && (stage == STAGE_VERTEX || stage == STAGE_FRAGMENT))
@@ -2949,6 +2967,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     Str s = {0};
     sp(&s, "#version 460\n");
     if (!maxwell_no_int64) sp(&s, "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n");
+    if (c->key && (c->key->perf & MW_PERF_NMINMAX)) sp(&s, "#extension GL_EXT_spirv_intrinsics : require\n");
     sp(&s, "%s", glsl_prelude);
     if (maxwell_no_int64) sp(&s, "%s", glsl_int32_helpers);
     if (maxwell_native_half && stage != STAGE_VERTEX) {
@@ -2966,7 +2985,16 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         // operand that isn't NaN and a clamp to [0, 1] is the saturate modifier (NaN to 0) - the Maxwell semantics
         // the helpers spell out with NaN tests (two tests and selects per fmin / fmax, ~40 in the lit pass's light
         // loop). For the code after here only.
-        sp(&s, "#define fmin min\n#define fmax max\n#define saturate(x) clamp((x), 0.0f, 1.0f)\n");
+        if (!(c->key && (c->key->perf & MW_PERF_NMINMAX)))
+            sp(&s, "#define fmin min\n#define fmax max\n#define saturate(x) clamp((x), 0.0f, 1.0f)\n");
+    }
+    if (c->key && (c->key->perf & MW_PERF_NMINMAX)) {
+        // (MW_PERF_NMINMAX, gu-native 1df350c1) one instruction each with the NaN rules kept: GLSL.std.450's NMin and
+        // NMax (79, 80) give the operand that isn't NaN, NClamp (81) is NMin(NMax(x, 0), 1) - NaN saturates to 0.
+        sp(&s, "spirv_instruction(set = \"GLSL.std.450\", id = 79) float nmin_(float a, float b);\n"
+               "spirv_instruction(set = \"GLSL.std.450\", id = 80) float nmax_(float a, float b);\n"
+               "spirv_instruction(set = \"GLSL.std.450\", id = 81) float nclamp_(float x, float lo, float hi);\n"
+               "#define fmin nmin_\n#define fmax nmax_\n#define saturate(x) nclamp_((x), 0.0f, 1.0f)\n");
     }
     for (int i = 0; i < 18; i++) {
         if (!(info->cbuf_mask & (1u << i))) continue;
@@ -3135,7 +3163,10 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         for (int i = 0; i < 32; i++) {
             if (!(c->in_attr_mask & (1u << i))) continue;
             const char *interp = (c->flat_mask & (1u << i)) ? "flat " : (c->noperspective_mask & (1u << i)) ? "noperspective " : "";
-            sp(&s, "layout(location = %d) %sin vec4 v%d;\n", i, interp, i);
+            if (info->linear_input_mask & (1u << i))
+                sp(&s, "layout(location = %d) in vec4 linear_v%d;\n", i, i);
+            else
+                sp(&s, "layout(location = %d) %sin vec4 v%d;\n", i, interp, i);
         }
         for (int rt = 0; rt < 8; rt++) {
             if (!((c->omap_target >> (rt * 4)) & 0xF)) continue;
@@ -3155,6 +3186,9 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         if (c->uses_shared) sp(&s, "shared uint smem[%d];\n", SMEM_WORDS);
     }
     sp(&s, "void main() {\n");
+    for (int i = 0; i < 32; i++)
+        if (info->linear_input_mask & (1u << i))
+            sp(&s, "  vec4 v%d = linear_v%d * gl_FragCoord.w;\n", i, i);
     if (stage == STAGE_VERTEX) {
         sp(&s, "  gl_Position = vec4(0, 0, 0, 1);\n");
         for (int i = 0; i < 32; i++)
@@ -3185,11 +3219,19 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     }
     free(body.buf);
     if (stage == STAGE_VERTEX) {
+        if (maxwell_finite_position && c->glsl)
+            sp(&s, "  if (any(greaterThan(floatBitsToUint(gl_Position) & 0x7FFFFFFFu, uvec4(0x7F800000u)))) "
+                   "gl_Position = vec4(1e30, 1e30, 0.0, 1.0);\n");
         if (key && key->flip_y) sp(&s, "  gl_Position.y = -gl_Position.y;\n");
         if (key && key->flip_x) sp(&s, "  gl_Position.x = -gl_Position.x;\n");
         if (key && key->depth_minus_one) sp(&s, "  gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;\n");
         if (key && key->depth16_quant) sp(&s, "  gl_Position.z = floor(gl_Position.z * 65535.0f + 0.5f) / 65535.0f;\n");
         else if (key && key->depth24_quant) sp(&s, "  gl_Position.z = floor(gl_Position.z * 16777215.0f + 0.5f) / 16777215.0f;\n");
+        // Perspective interpolation divides by W per vertex. Preweight by W, then remove
+        // the normalization in the fragment stage to recover screen-linear interpolation.
+        for (int i = 0; key && i < 32; i++)
+            if (key->linear_output_mask & c->out_attr_mask & (1u << i))
+                sp(&s, "  v%d *= gl_Position.w;\n", i);
     } else if (stage == STAGE_FRAGMENT) {
         int r = 0;
         for (int rt = 0; rt < 8; rt++) {
@@ -3236,6 +3278,55 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     return info;
 }
 
+// (MW_PERF_IPA) After an instruction's text (from at): a register it assigns, under any condition, no longer holds what
+// ipa_w says; then the instruction's own mark. Every register write is spelled "r<n> = ..." (or a compound assignment)
+// in the body. (gu-native 1df350c1)
+static void ipa_w_track(Ctx *c, size_t at) {
+    const char *b = c->body.buf, *e = b + c->body.len;
+    for (const char *p = b + at; p < e; p++) {
+        if (*p != 'r' || (p > b && id_char(p[-1]))) continue;
+        const char *q = p + 1;
+        int r = 0;
+        while (q < e && *q >= '0' && *q <= '9' && r < 1000) r = r * 10 + (*q++ - '0');
+        if (q == p + 1 || (q < e && id_char(*q))) continue;
+        while (q < e && *q == ' ') q++;
+        if (e - q < 3) continue;
+        bool set = (q[0] == '=' && q[1] != '=') || (q[0] && strchr("+-*/%&|^", q[0]) && q[1] == '=') ||
+                   ((q[0] == '<' || q[0] == '>') && q[1] == q[0] && q[2] == '=') || (q[0] == '+' && q[1] == '+') ||
+                   (q[0] == '-' && q[1] == '-');
+        if (set && r < 256) c->ipa_w[r] = 0;
+    }
+    if (c->ipa_w_reg >= 0) c->ipa_w[c->ipa_w_reg] = (uint8_t)c->ipa_w_mark;
+}
+
+// (MW_PERF_VSTRIM, gu-native 1df350c1) A GLSL vertex shader's outputs not in keep (its fragment shader's attr_mask)
+// become plain variables: their math and stores are then dead code to the driver's compiler (and the tiler stores
+// fewer varyings a vertex). Only those declarations change.
+void maxwell_trim_outputs(ShaderInfo *vs, uint32_t keep) {
+    if (!vs || !vs->msl || vs->stage != STAGE_VERTEX) return;
+    for (int i = 0; i < 32; i++) {
+        if (!(vs->out_mask & ~keep & (1u << i))) continue;
+        char decl[64], var[24];
+        int n = snprintf(decl, sizeof decl, "layout(location = %d) out vec4 v%d;\n", i, i);
+        int m = snprintf(var, sizeof var, "vec4 v%d;\n", i);
+        char *at = strstr(vs->msl, decl);
+        if (!at) continue;
+        memcpy(at, var, (size_t)m);
+        memmove(at + m, at + n, strlen(at + n) + 1);
+    }
+}
+
+uint32_t maxwell_screen_linear_mask(const uint8_t *blob, size_t max_size) {
+    if (max_size < 0x80) return 0;
+    uint32_t mask = 0;
+    // SPH ImapGenericVector: mode 3 in any of the four packed components.
+    for (int i = 0; i < 32; i++) {
+        uint8_t modes = blob[0x30 + 0x18 + i];
+        if (modes & (modes >> 1) & 0x55) mask |= 1u << i;
+    }
+    return mask;
+}
+
 ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, const ShaderKey *key) {
     return maxwell_translate_bounded(blob, max_size, 0, stage, key);
 }
@@ -3258,12 +3349,7 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
     if (stage == STAGE_FRAGMENT) {
         c->omap_target = *(const uint32_t *)(sph + 0x48);
         c->omap_depth = (*(const uint32_t *)(sph + 0x4C) >> 1) & 1;
-        // ImapGenericVector[32] (SPH 0x18): 2 bits per component of each generic input, 1 constant, 2 perspective,
-        // 3 screen-linear. An input with a screen-linear component is noperspective (in practice all its used
-        // components agree).
-        for (int i = 0; i < 32; i++)
-            for (int k = 0; k < 4; k++)
-                if (((sph[0x18 + i] >> (k * 2)) & 3) == 3) c->noperspective_mask |= 1u << i;
+        c->noperspective_mask = maxwell_screen_linear_mask(blob, max_size);
     }
     // find the end: the last EXIT followed by self-branch padding, or max_size
     size_t n = (max_size - (code - blob)) / 8;
@@ -3335,13 +3421,18 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
         us = calloc(end + 1, sizeof *us);
         ue = calloc(end + 1, sizeof *ue);
     }
+    bool ipa_fold = c->glsl && stage == STAGE_FRAGMENT && key && (key->perf & MW_PERF_IPA);
     for (size_t i = 0; i < end && !c->fail; i++) {
         if (i % 4 == 0) continue;
         uint32_t pc = (uint32_t)(i * 8);
         if (any_branch && label[i]) sp(&c->body, "  case %uu:\n", pc);
+        if (label[i]) memset(c->ipa_w, 0, sizeof c->ipa_w);  // (reached from elsewhere too)
         if (us) us[i] = (uint32_t)c->body.len;
         if (annotate) sp(&c->body, "    // pc %x: %016llx\n", pc, (unsigned long long)((const uint64_t *)code)[i]);
+        size_t ipa_at = c->body.len;
+        c->ipa_w_reg = -1;
         emit_insn(c, ((const uint64_t *)code)[i], pc);
+        if (ipa_fold) ipa_w_track(c, ipa_at);
         if (dbg && pc == maxwell_dbg_pc) {
             int rr = maxwell_dbg_reg % 1000, half = maxwell_dbg_reg / 1000;  // +1000: low f16, +2000: high f16
             c->reg_used[rr] = 1;

@@ -270,18 +270,31 @@ const char *coop_net_room_code(void);  // current host code for display, empty f
 int coop_net_local_join_port(void);  // host port reachable at 127.0.0.1, or 0
 bool coop_net_split_room(void);  // room created on demand for split screen
 const char *coop_net_error(void);  // the last start failure ("" none)
-// (BOTWRecompAndroid, 2026-12-04) PC compatibility mode: play with a PC running Savage Wind Co-op 0.3.5 (protocol 111; 0.3.0 and 0.3.4 are not spoken). On when
+// (BOTWRecompAndroid, 2026-12-04; 2026-12-11) PC compatibility mode: play with a PC running Savage Wind Co-op 0.6.x (protocol 125 .. 128, answered in the PC's own; 0.5.8.2 and older are not spoken). On when
 // the next coop_net_start is after coop_net_set_pc_mode(true) (the menu's "Play with PC") or with SAVAGEWIND_COOP_PC=1. Then:
-// protocol 111, plain datagrams, IPv4, two players, no LAN beacon / name refusal / invite codes / STUN / host's world, and
-// held items, name packets, armor names and events 10 / 30 / 39 / 40..43 are translated at the edges (coop_net.c, pc_out / pc_in).
+// protocol 125 .. 128, plain datagrams, IPv4, two players, no LAN beacon / name refusal / invite codes / STUN / host's world, and
+// held items, name packets, armor names and events 10 / 27 / 30 / 39 / 40..55 are translated at the edges (coop_net.c, pc_out / pc_in).
 // SAVAGEWIND_COOP_PC_QUIRKS=1 (with PC mode; tools/coop_bot -P, tests): also send what only a PC sends (a held item's rotation,
 // a look index, the host options, an armor dye).
 void coop_net_set_pc_mode(bool on);
 bool coop_net_world_locked_by_pc(void);
 bool coop_net_pc_mode(void);  // the running (or last) network is in PC mode
-typedef struct { uint32_t looks, held_rot, dye, settings, revive_events, drops, ignored_events; } CoopPcSeen;  // (tests, tools/coop_bot) PC-only fields received
+typedef struct { uint32_t looks, held_rot, dye, settings, revive_events, drops, ignored_events, boltwarn, blue_fire, tree_drops, old_items; } CoopPcSeen;  // (tests, tools/coop_bot) PC-only fields received (old_items: rupees / keys held back from an older PC)
 void coop_net_pc_seen(CoopPcSeen *out);
-void coop_net_pc_host_settings(int *enemy_hp, int *revive);  // a PC host's enemy life percent per extra player and death mode (COOP_REVIVE_*): -1 not heard. Not applied here
+void coop_net_pc_host_settings(int *enemy_hp, int *revive);  // a PC host's enemy life percent per extra player and death mode (COOP_REVIVE_*): -1 not heard. The death mode is not applied here
+// (ENEMYHP, protocol 104; the PC's 101) Shared enemies' life percent added per extra player (0 off, max COOP_ENEMY_HP_MAX).
+// The host decides: set ours (the menu / settings, every frame); read the one in force: ours when hosting or solo, the
+// host's as a guest (-1 until heard). It travels in the name packet's pad2 (low 16 bits: percent + 1, 0 = not said), the
+// same place a PC's 0.6 name packet has its enemy_hp.
+#define COOP_ENEMY_HP_MAX 400
+void coop_net_set_enemy_hp(int per);
+int coop_net_enemy_hp(void);
+// The player count it goes by, the same in every phone of the room: the host's (the most players it heard at once in this
+// room) travels in pad2 bits 16..23 (0: not said). Ours is set every frame; a guest reads the host's (0: not heard, or a
+// host / no network). The room serial changes with every room (a start, a guest's new host session): the count starts again.
+void coop_net_set_enemy_hp_players(unsigned n);
+unsigned coop_net_enemy_hp_players(void);
+uint32_t coop_net_room_serial(void);
 // The co-op menu (title button, Options > Co-op): on unless SAVAGEWIND_COOP_MENU=0
 bool coop_menu_on(void);
 
@@ -432,6 +445,15 @@ bool coop_net_is_host(void);  // started without SAVAGEWIND_COOP_PEER: this side
 #define COOP_ENEMY_FROZEN (1u << 17)
 #define COOP_ENEMY_SHOCKED (1u << 18)
 #define COOP_ENEMY_ELEM_MASK (COOP_ENEMY_BURNING | COOP_ENEMY_FROZEN | COOP_ENEMY_SHOCKED)
+// (HITKIND, Savage Wind Co-op 0.6.3 / PC protocol 126, the same bits in ours) The sender's own player hit this enemy in the
+// last 0.6 s (its damage total grew): the kind (receiver +0x54, 0..31) and power (+0x7c, 0..31) of that hit as its game
+// took it, so the game that runs the enemy replays the same hit (a spin / charged / jump attack knocks it down there too,
+// not only a flinch). New bits in an existing field: an older peer drops them.
+#define COOP_ENEMY_HITKIND (1u << 21)
+#define COOP_ENEMY_HIT_KIND_SHIFT 22
+#define COOP_ENEMY_HIT_KIND_MASK (31u << COOP_ENEMY_HIT_KIND_SHIFT)
+#define COOP_ENEMY_HIT_POW_SHIFT 27
+#define COOP_ENEMY_HIT_POW_MASK (31u << COOP_ENEMY_HIT_POW_SHIFT)
 #define COOP_ENEMY_ELEM_FRESH_NS 750000000ull
 uint32_t coop_net_remote_enemy_elem(uint32_t hash);
 // (58, host only: never on the wire) In the host's own entries (coop_net_set_enemies): which player runs the enemy
@@ -622,6 +644,35 @@ typedef struct {
     char name[32];     // SHOT of a weapon: its actor name, Weapon_ and letters/digits/_ only, NUL-terminated; else all 0
 } CoopThrowFly;
 bool coop_throw_fly_ok(const CoopThrowFly *e);  // (the receiver's validation; tests)
+// (WEAPONSYNC; Savage Wind Co-op 0.4 / PC protocol 116: the same number and layout, so a PC and a phone share them) What an
+// enemy holds in equipment slot `slot` (0: the weapon in hand, 1: the shield) in the game that runs it
+// (runtime/coop_eweapon.inc); "" = the weapon sent before for that slot was dropped. The other game gives its following
+// copy the same weapon. `taken`: the map HashId of the placed weapon it picked up (a stand, a log, the ground; 0: none, or
+// its own map equipment): the PC removes its own one; we do not (yet). A phone of protocol 104 without it ignores the event.
+#define COOP_EV_ENEMY_WEAPON 47
+typedef struct {
+    uint32_t hash;   // the enemy's shared key, not 0
+    uint8_t slot;    // < 2
+    uint8_t pad[3];  // 0
+    char name[32];   // "" or "Weapon_" + [A-Za-z0-9_], NUL-terminated, the rest 0
+    uint32_t taken;  // 0 when name is ""
+} CoopEnemyWeapon;
+bool coop_enemy_weapon_ok(const CoopEnemyWeapon *e);  // (the receiver's validation; tests)
+// (EWLOOSE; Savage Wind Co-op 0.6.3 / PC protocol 126, the same number and layout) The weapon in an enemy's slot 0 that
+// fell out of its hand while the slot still names it (the game keeps the link while it lies on the ground), from the game
+// that runs the enemy: `held` 0 = it lies still at pos/rot (a quaternion x y z w); `held` 1 = it is back in the hand
+// (pos/rot 0). The other game puts its own loose copy there, or keeps its copy's weapon in the hand while the owner's is.
+#define COOP_EV_ENEMY_WEAPON_REST 55
+typedef struct {
+    uint32_t hash;   // the enemy's shared key, not 0
+    uint8_t slot;    // 0
+    uint8_t held;    // 0 or 1
+    uint8_t pad[2];  // 0
+    char name[32];   // "Weapon_" + [A-Za-z0-9_], NUL-terminated, the rest 0
+    float pos[3];    // finite, |v| < 100000 (0 when held)
+    float rot[4];    // a unit quaternion (length 0.9..1.1) when lying; 0 when held
+} CoopEnemyWeaponRest;
+bool coop_enemy_weapon_rest_ok(const CoopEnemyWeaponRest *e);  // (the receiver's validation; tests)
 // (protocol 67) A felled tree's trunk (runtime/coop/trees.inc, SAVAGEWIND_COOP_TRUNKS): the game that moves it last
 // ("owner", first the one whose player cut the tree) sends its pose while it moves and once more when it rests; the
 // other game holds its own trunk of the same tree there. GONE: it was cut into pieces there.
@@ -903,6 +954,11 @@ bool coop_pose_ok(const CoopPose *p);                          // (the receiver'
 // the flag and gets the items. area: crc32 of the sender's area text (as CoopState.area).
 #define COOP_EV_WORLD 1
 #define COOP_EV_ITEM 2
+// (Savage Wind Co-op 127 FOUNDRUPEES, 128 SMALLKEY) two COOP_EV_ITEM names that are not pouch items: a shared chest's rupees /
+// a quest's pay into the wallet (at most 999 each; more comes in several), and the map's small keys (a shrine / Divine Beast
+// chest's key, at most 9). Builds before them ignore both names (not an item kind they share).
+#define COOP_ITEM_RUPEES "CurrentRupee"
+#define COOP_ITEM_SMALLKEY "SmallKey"
 typedef struct {
     float pos[3];
     uint32_t hashid;  // the placed actor's map HashId (0: a named progress flag)

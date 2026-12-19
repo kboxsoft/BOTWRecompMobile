@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cheatvm.h"
 #include "coop_net.h"
 #include "cpu.h"
 #include "hle.h"
@@ -460,6 +461,9 @@ static void avx_frame(Cpu *c, int f, uint64_t pinfo);
 static void avx_drop(Cpu *c, int f, uint64_t pinfo);
 static bool drops_owns_gain(const char *name, uint64_t now);
 static void drops_event(Cpu *c, uint16_t type, const uint8_t *data, int len);
+static void eweapon_event(uint16_t type, const uint8_t *data, int len);  // (coop_eweapon.inc)
+static void eweapon_frame(Cpu *c);
+static void eweapon_reset(void);
 static void story_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
 static void fauna_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
 static void trees_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
@@ -1222,6 +1226,7 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 #include "coop_arrows.inc"
 #include "coop_shots.inc"
 #include "coop_drops.inc"
+#include "coop_eweapon.inc"
 #include "coop_thrown.inc"
 #include "coop_fauna.inc"
 #include "coop_npc.inc"
@@ -1251,6 +1256,7 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 #include "coop_collide.inc"
 #include "coop_evanim.inc"
 #include "coop_tint.inc"
+#include "coop_cheats.inc"
 
 static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     net_frames++;
@@ -1290,7 +1296,9 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     time_frame(), weather_frame(c), moon_frame(c);  // (the host's clock and weather: coop_world.inc)
     horse_publish(c, pinfo, area);
     mounts_publish(c, pinfo, area);
+    (void)enemy_hp_pct();            // (ENEMYHP: our setting out when hosting, also with no enemy near)
     enemies_frame(c, pinfo, p);      // (shared enemies: coop_enemies.inc)
+    eweapon_frame(c);                // (what the enemies hold, loose weapons: coop_eweapon.inc)
     npc_publish();
     share_frame(c, pinfo, p);        // (shared chests, items and progress: coop_share.inc; after the figures' AS of last frame)
     drops_frame(c);                  // (items dropped by a player: coop_drops.inc)
@@ -1445,12 +1453,15 @@ void rt_coop_frame(Cpu *c) {
         for (int i = 0; i < FIGURES; i++) fig[i].pid = -1;
         coop_net_init();  // (SAVAGEWIND_COOP_PORT / _PEER; nothing without them)
     }
-    bool on = spawn || coop_net_on();
-    if (!c || (!on && !rt_coop_wanted()) || !code_matches()) return;
+    if (c && !coop_net_on()) cheatvm_frame();  // (cheat files, runtime/cheatvm.c: any game version, solo only; nothing when none is on)
+    bool on = spawn || coop_net_on(), cheats = !coop_net_on() && cheats_any();  // (cheats: coop_cheats.inc, solo only)
+    if (!c || (!on && !cheats && !rt_coop_wanted()) || !code_matches()) return;
     float p[3];
     uint64_t pinfo = player_pos(p);
     bool world = pinfo && !scene_loading(pinfo);
     atomic_store_explicit(&save_loaded, world, memory_order_relaxed);
+    if (cheats && world) cheats_frame(c, pinfo);
+    else cheats_not_in_world();
     if (!on) return;
     if (!world) {  // (loading, or the title screen)
         revive_world_gone(), map_not_in_world(), tags_store(NULL, 0), enemies_not_in_world(), share_not_in_world(), horse_not_in_world();
@@ -1461,7 +1472,7 @@ void rt_coop_frame(Cpu *c) {
         stasisfoe_not_in_world(), flame_not_in_world(), pvp_not_in_world(), entry_not_in_world(), sign_not_in_world();
         at_not_in_world(), ragdoll_not_in_world(), stasisfx_not_in_world(), avsnd_not_in_world(), mounts_not_in_world(), evanim_not_in_world(), tint_not_in_world();
         ccol_park_all(c, pinfo), ccol_not_in_world();
-        if (coop_net_on()) coop_net_set_hour(-1);
+        if (coop_net_on()) coop_net_set_hour(-1), (void)enemy_hp_pct();  // (ENEMYHP: the host's setting out from the title too)
         return;
     }
     atomic_store_explicit(&world_ns, plat_now_ns(), memory_order_relaxed);
@@ -1486,9 +1497,10 @@ RT_ON_RESET(coop_reset) {
     memset(as_inst_last, 0, sizeof as_inst_last), memset(as_idx_last, 0, sizeof as_idx_last);
     looks_reset(), map_reset(), world_reset(), enemies_reset(), share_reset(), horse_reset(), arrows_reset(), shots_reset(), thrown_reset();
     switches_reset(), water_reset(), objects_reset(), runes_reset();
-    drops_reset(), story_reset(), avx_reset(), gbm_reset(), cel_reset();
+    drops_reset(), eweapon_reset(), story_reset(), avx_reset(), gbm_reset(), cel_reset();
     trees_reset(), grass_reset(), cfire_reset(), gusts_reset();
     beast_reset(), castle_reset(), gyro_reset(), lightning_reset();
     stasisfoe_reset(), flame_reset(), pvp_reset(), entry_reset(), memset(entry_gone_h, 0, sizeof entry_gone_h), sign_reset();
     at_reset(), ragdoll_reset(), stasisfx_reset(), avsnd_reset(), mounts_reset(), evanim_reset(), tint_reset();
+    cheats_not_in_world();
 }

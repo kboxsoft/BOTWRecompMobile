@@ -14,6 +14,7 @@
 #if BOTW_BACKEND_METAL
 #include "metal/rqueue.h"
 #endif
+#include "vulkan/panvk_cs_hangs.h"
 #include "vulkan/watchdog.h"
 
 void renderer_sync(void);
@@ -382,8 +383,11 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     // its screen is still up (framepace_on_title for a few frames), and each menu cost the next 300 frames their lag -
     // ~12 s at ~26 fps instead of 30 after every menu (#374 #439 #433, POCO F7 Ultra 2026-11-15). A load lasts seconds.
     if (lag > 0 && env_lag < 0) {
-        static int LAG_SETTLE = -1;  // (LARECOMP_LAG_SETTLE=<frames>: 300 as before)
-        if (LAG_SETTLE < 0) LAG_SETTLE = getenv("LARECOMP_LAG_SETTLE") ? atoi(getenv("LARECOMP_LAG_SETTLE")) : 30;
+        static int LAG_SETTLE = -1;  // (LARECOMP_LAG_SETTLE=<frames>: 300 on gcopy/Mali GPUs, 30 with heap import)
+        if (LAG_SETTLE < 0) {
+            extern bool vk_gcopy_mode(void);
+            LAG_SETTLE = nvn_sync_lag_settle_frames(vk_gcopy_mode(), getenv("LARECOMP_LAG_SETTLE"));
+        }
         static int lag_away = -1;  // (LARECOMP_LAG_AWAY=<frames>, 0: as before - an A/B)
         if (lag_away < 0) lag_away = getenv("LARECOMP_LAG_AWAY") ? atoi(getenv("LARECOMP_LAG_AWAY")) : 45;
         extern uint64_t vk_scene_frame(void), renderer_present_count(void);
@@ -405,8 +409,8 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         if (!world_since || !world || now - world_since < (uint64_t)LAG_SETTLE) lag = 0;
         static bool was_on;
         if ((lag > 0) != was_on && (was_on = lag > 0))
-            LOG("[synclag] on at frame %llu (the world back since frame %llu)\n", (unsigned long long)now,
-                (unsigned long long)world_since);
+            LOG("[synclag] on at frame %llu (the world back since frame %llu, settle %d)\n", (unsigned long long)now,
+                (unsigned long long)world_since, (int)LAG_SETTLE);
     }
     extern int vk_ab(const char *what);
     int ab = vk_ab("synclag");
@@ -548,7 +552,18 @@ NVN(nvnMemoryPoolInitialize) {
     SET_HOST(A(0), p);
     RET(1);
 }
-NVN(nvnMemoryPoolFinalize) { free(HOST(NvnPool, A(0))); SET_HOST(A(0), 0); }
+#if !BOTW_BACKEND_VULKAN
+// Mach-O rejects undefined weak references in an executable, and the Metal backend has no queued write-backs to forget.
+void vk_wb_forget(uint64_t lo, uint64_t hi) { (void)lo; (void)hi; }
+#endif
+
+NVN(nvnMemoryPoolFinalize) {
+    extern void vk_wb_forget(uint64_t lo, uint64_t hi) __attribute__((weak));  // (vulkan/exec.c: its queued write-backs)
+    NvnPool *p = HOST(NvnPool, A(0));
+    if (p && vk_wb_forget) vk_wb_forget(p->storage, p->storage + p->size);
+    free(p);
+    SET_HOST(A(0), 0);
+}
 NVN(nvnMemoryPoolSetDebugLabel) { (void)c; }
 NVN(nvnMemoryPoolMap) { RET(HOST(NvnPool, A(0))->storage); }
 NVN(nvnMemoryPoolGetBufferAddress) { RET(HOST(NvnPool, A(0))->storage); }  // GPU address == CPU address
@@ -1493,7 +1508,18 @@ NvnDescPool *nvn_find_pool(NvnDescPool **reg, uint64_t guest_pool) {
 
 // ================================================================== programs
 NVN(nvnProgramInitialize) { SET_HOST(A(0), calloc(1, sizeof(NvnProgram))); RET(1); }
-NVN(nvnProgramFinalize) { free(HOST(NvnProgram, A(0))); SET_HOST(A(0), 0); }
+#ifdef __ANDROID__
+void vk_compute_note(const NvnShaderStage *s);  // (vulkan/exec.c: compute programs made ahead)
+void vk_compute_forget(uint64_t code);
+#endif
+NVN(nvnProgramFinalize) {
+    NvnProgram *p = HOST(NvnProgram, A(0));
+#ifdef __ANDROID__
+    if (p && (p->stage_mask & (1u << 5))) vk_compute_forget(p->stages[5].code_addr);
+#endif
+    free(p);
+    SET_HOST(A(0), 0);
+}
 NVN(nvnProgramSetDebugLabel) { (void)c; }
 NVN(nvnProgramSetSampleShading) { (void)c; }
 NVN(nvnProgramSetSubroutineLinkage) { RET(1); }
@@ -1525,6 +1551,9 @@ static void set_shaders(Cpu *c, int stride) {
         p->stages[stage].const_offset = *(const uint32_t *)(control + 0x700);
         p->stages[stage].const_size = *(const uint32_t *)(control + 0x6FC);
         p->stage_mask |= 1u << stage;
+#ifdef __ANDROID__
+        if (stage == 5) vk_compute_note(&p->stages[5]);
+#endif
     }
     RET(1);
 }
@@ -1594,15 +1623,16 @@ NVN(nvnWindowSetPresentInterval) {
     static int force = -1;  // (LARECOMP_FORCE_INTERVAL=<n>, diagnosis: the game's choice replaced - slow motion if it doesn't fit)
     if (force < 0) force = getenv("LARECOMP_FORCE_INTERVAL") ? atoi(getenv("LARECOMP_FORCE_INTERVAL")) : 0;
     if (force > 0) c->x[1] = (uint64_t)force;
-    // BOTW 1.8.2's frame loop (lr 0x7001012a34, 1.9.0: 0x70011267c4; x19 = the framework; [fw+0x234] the highest
-    // interval it may pick): never 3 while the runtime sets the game's clock (runtime/hle/framepace.c), as
+    // BOTW 1.8.2's frame loop (lr 0x7001012a34, 1.9.0: 0x70011267c4, 1.6.0: 0x7001614924; x19 = the framework;
+    // [fw+0x234] the highest interval it may pick, 1.6.0: [fw+0x22c]): never 3 while the runtime sets the game's clock (runtime/hle/framepace.c), as
     // SavageWindRecomp does - but while the clock is in its 20 fps way (rt_vfr_update's interval 3: Frame rate 20,
     // or frames that slow), 3 always, as on the console. Left to pick, the frame loop went back to 2 within a frame or
     // two, and Link sank into the ground after a hit (2026-11-02; with 3 held he didn't). Following the clock's
     // interval, not the setting, keeps the two together while the frame rate changes too.
-    if (framepace_on() && c->x[30] == GUEST_LO + (g_game_version == 190 ? 0x11267c4ull : 0x1012a34ull)) {
+    if (framepace_on() && c->x[30] == GUEST_LO + (g_game_version == 190 ? 0x11267c4ull
+                                                : g_game_version == 160 ? 0x1614924ull : 0x1012a34ull)) {
         bool twenty = framepace_interval() == 3;
-        uint32_t *max_iv = (uint32_t *)(uintptr_t)(c->x[19] + 0x234), top = twenty ? 3 : 2;
+        uint32_t *max_iv = (uint32_t *)(uintptr_t)(c->x[19] + (g_game_version == 160 ? 0x22c : 0x234)), top = twenty ? 3 : 2;
         if (*max_iv > top) *max_iv = top;
         if (force <= 0 && twenty) c->x[1] = 3;
         else if (force <= 0 && fps_mode_now() == 4) c->x[1] = 1;  // (Frame rate 40 / 45: the clock's interval 1 too)
@@ -1710,7 +1740,7 @@ NVN(nvnQueuePresentTexture) {
         if (on < 0) on = !getenv("LARECOMP_PRESENT_WAIT") || atoi(getenv("LARECOMP_PRESENT_WAIT"));
         extern volatile uint64_t g_vsync_count;
         extern __thread uint64_t g_blocked_ns;  // (kernel.c: the pacer counts this as idle, not frame work)
-        int cap = fps_mode_now() == 2 || fps_mode_now() == 4 ? 1 : fps_mode_now() == 3 ? 3 : 2;  // (20: 3; 45: 60's)
+        int cap = fps_mode_now() == 2 || fps_mode_now() == 4 || fps_mode_now() == 5 ? 1 : fps_mode_now() == 3 ? 3 : 2;  // (20: 3; 45, 120: 60's)
         int n = w->interval > cap ? w->interval : cap;
         if (on && framepace_on()) {
             // BOTW 1.8.2 (runtime/hle/framepace.c): a steady grid at the chosen frame rate, whatever the interval;
@@ -1723,7 +1753,16 @@ NVN(nvnQueuePresentTexture) {
             if (last && t0 < target) plat_sleep_until_ns(target);
             uint64_t t1 = plat_now_ns();
             g_blocked_ns += t1 - t0;
-            bool on_grid = last && t1 < target + period;
+            // A frame late by up to catchup periods keeps the grid: the next ones go out without waiting until they are
+            // back on it. With FIFO (Frame rate 120: vulkan/device.c present_mode) the frames that catch up wait in the
+            // swapchain's queue, so the game runs a frame ahead of the screen and the next late frame (BOTW's world
+            // takes ~20 ms every 10-20 frames in a shrine where the rest take ~7) is shown on time - the present
+            // snapshots of Swap2-Native (MKWDroid docs/reference/frame-rate.md), its queue the swapchain's own.
+            // LARECOMP_PACE_CATCHUP=<periods> (1: as before).
+            static int catchup_env = -2;
+            if (catchup_env == -2) catchup_env = getenv("LARECOMP_PACE_CATCHUP") ? atoi(getenv("LARECOMP_PACE_CATCHUP")) : -1;
+            int catchup = catchup_env > 0 ? catchup_env : fps_mode_now() == 5 && framepace_target() == 120 ? 3 : 1;
+            bool on_grid = last && t1 < target + period * (uint64_t)catchup;
             last = on_grid ? target : t1;
             framepace_presented(last, on_grid);
             // The grid's phase against the display (vulkan/device.c backend_vsync_offset): the next frame queued half

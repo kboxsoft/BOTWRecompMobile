@@ -1,9 +1,12 @@
 // User settings (botwrecompandroid.ini next to the executable's working directory), edited from the in-game menu.
 #pragma once
-// the performance overlay's items (Settings.overlay_items, ui/perf_overlay.mm)
+// the performance overlay's items (Settings.overlay_items, ui/perf_overlay.mm). OVERLAY_LOW1 (the 1% low) is off by
+// default: outside OVERLAY_ALL, so a saved overlay_items = 63 keeps it off too
 enum { OVERLAY_FPS = 1, OVERLAY_THROTTLE = 2, OVERLAY_GPU = 4, OVERLAY_CPU = 8, OVERLAY_BATTERY = 16, OVERLAY_MEMORY = 32,
-       OVERLAY_ALL = 63 };
+       OVERLAY_ALL = 63, OVERLAY_LOW1 = 64 };
 #include <stdbool.h>
+
+#include "platform.h"  // (PLAT_TOUCH below: the same struct in every compile unit, tests included)
 
 enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
 enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12 };
@@ -16,6 +19,9 @@ enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /
 #else
 #define UPSCALE_SHARP UPSCALE_FSR1
 #endif
+// Settings.scale_filter: how the GPU resizes the final image to the window (nvn/vulkan/exec.c vk_present_draw). The
+// values are stable (the ini keeps their names: settings.c); bilinear, 0, is what the present always did.
+enum { SCALE_FILTER_BILINEAR = 0, SCALE_FILTER_NEAREST = 1, SCALE_FILTER_BICUBIC = 2, SCALE_FILTER_FSR1 = 3 };
 enum { AA_OFF = 0, AA_SMAA = 1, AA_FXAA = 2 };
 // System language served to the game (runtime/services/am.c GetDesiredLanguage, services/hid_set.c GetLanguageCode):
 // the game picks its text language from it, as it would from the Switch's own system setting. LANG_AUTO follows the
@@ -30,14 +36,23 @@ typedef struct {
     int aspect;          // ASPECT_*: unlocked = fill the window (wider/taller views), original = 16:9 with bars
     bool center_world_map;  // use the original map proportions on narrow landscape screens in Unlocked mode
     bool fullscreen;
-    int res_mode;        // RES_MATCH, 1..4 (N x the Switch's 1080p), RES_DYNAMIC, RES_Q75/50/25 (share of the display)
+    int res_mode;        // RES_MATCH, 1..4 (N x the Switch's docked 900p scene), RES_DYNAMIC, RES_Q75/50/25 (share of the display)
     int upscaler;        // UPSCALE_*: how a lower internal resolution reaches the window (MetalFX: macOS, FSR 1: Windows)
     int out_lines;       // Output resolution: the final image (scene + HUD) at most this many lines, scaled up to the
-                         // screen at the end (0: the screen's own; 1080 / 900 / 720; OUT_AUTO: 1080 on taller
+                         // screen at the end (0: the screen's own; 1080 / 900 / 720 / 540; OUT_AUTO: 1080 on taller
                          // screens, Android's default) - nvn/output_scale.c
+    bool out_display;    // Android: Output resolution's image scaled up to the screen by the display (the window images
+                         // at its size, the compositor scaling them) instead of the GPU's last pass - nvn/vulkan/device.c
+    int scale_filter;    // SCALE_FILTER_*: Android: the GPU's resize of the final image to the window when it is smaller
+                         // (not the 3D scene's upscale: upscaler)
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
+    float color_saturation, color_contrast, color_brightness;  // Video > Color: a last post pass (1 / 1 / 1: off)
     bool shadows;        // the game's shadows drawn (off: their draws skipped - a flatter picture, a little less GPU
                          // work; vulkan/exec.c)
+    // Video > Effects: the game's post effects, each drawn or left out (vulkan/exec.c, by fragment-shader hash: BOTW
+    // 1.9.0's / 1.8.2's programs, SavageWind's): the bloom's glow, the distance blur, the ambient occlusion, the light
+    // lamps / torches / fires cast around them, the light shafts. Off: less GPU work - for GPU-bound phones (Mali)
+    bool bloom, depth_of_field, ambient_occlusion, local_lights, light_shafts;
     float volume;        // master volume, 1 = 100%
     int music_volume;    // percent of the game's music group volume at boot
     int effects_volume;  // percent of the game's effects group volume at boot
@@ -55,16 +70,22 @@ typedef struct {
     int fps_mode;         // 0: the game's own choice (30 / 60, the frame pacer), 1: 30 fps, 2: 60 fps, 3: 20 fps, 4: 45 fps
                           // (what runs: fps_mode_now - 30 while the device is too hot, thermal_cap)
     bool thermal_cap;     // 60 (or 40 / 45) fps drop to 30 while the platform reports overheating (hle/framepace.c)
+    int gpu_floor;        // Android, Turnip on an Adreno: the GPU clock floor held through KGSL (vulkan/gpu_floor.c): 0 off, 1 on, 2 auto (only while frames miss their deadline)
     float stick_deadzone;  // a controller's sticks: a round dead zone (share of the travel, 0-0.4), rescaled past it
                            // (hle/input.c): worn sticks that drift. 0: the game's own only
+    float stick_anti_deadzone;  // 0-0.3: past the dead zone a stick reads at least this much (hle/input.c), for games that
+                                // ignore small stick movements; 0: off
     int vibration;         // a controller's rumble from the game's vibration (hle/input.c), % (0: off; 100 by default)
     bool vibration_phone;  // the phone's own motor where no controller has one (hle/input.c; off by default)
 #if PLAT_TOUCH
     bool touch_controls;  // on-screen controls while no controller is connected (ui/touch_controls.mm)
-    int overlay_style;    // Show FPS's overlay (ui/perf_overlay.mm): 0 full, 1 compact (one line)
+    int overlay_style;    // Show FPS's overlay (ui/perf_overlay.mm): 0 full, 1 compact (one line), 2 the frame rate alone
     int overlay_scale, overlay_opacity;  // its size and opacity, % (40..150, 20..100)
+    int overlay_bg;       // its background's opacity, % (0..100: 0 the text alone, outlined), under overlay_opacity
+    bool overlay_fps_color;  // the frame rate green / yellow / red against the frame rate aimed at (hle/framepace.c)
     int overlay_items;    // OVERLAY_* bits: what it shows (all by default)
     float overlay_pos[2]; // its top left, a share of the screen, dragged there with a finger (negative: the corner)
+
     bool shader_int32;    // shader address math in 32-bit words even where the driver offers 64-bit (vulkan/exec.c)
     bool native_code;     // Android: the game's own code on the CPU, no build of it (runtime/native.c); off by default
     bool pipe_prewarm;    // Android: recorded graphics pipelines built while a save loads (vulkan/exec.c; experimental, off by default)
@@ -118,6 +139,7 @@ typedef struct {
     // and touch_cam_aim of both while aiming (the bow, a throw, the scope)
     bool touch_cam_direct;
     float touch_cam_sens, touch_cam_sens_y, touch_cam_aim;
+
 #endif
     int language;        // LANG_AUTO or an index into g_language_codes: the game's text language
     int voice_language;  // LANG_AUTO (the game's own voice for the text language, e.g. Japanese for Chinese) or an
@@ -130,20 +152,28 @@ typedef struct {
     // coop_name: the nickname (UTF-8, COOP_NAME_LEN); coop_addr: the last address joined; coop_room: the name of the
     // room to create ("": "<nickname>'s room"). No password is stored.
     bool coop_enabled;
-    bool coop_pc;  // PC compatibility mode: play with a PC running Savage Wind Co-op 0.3.5 (coop_net_set_pc_mode)
+    bool coop_pc;  // PC compatibility mode: play with a PC running Savage Wind Co-op 0.6 (coop_net_set_pc_mode)
     bool coop_map_off;  // Options > Co-op "Players on the map" turned off (stored inverted: on by default; coop_map.inc)
+    int coop_enemyhp;   // (ENEMYHP, coop_enemies.inc) host: shared enemies' life percent added per extra player (0 off, max 400)
     int coop_tint, coop_port;
     char coop_name[24];
     char coop_room[24];
     char coop_addr[128];
+    char mods_order[1024];  // game mods' order, the top one first (runtime/mods.c: folder names, separated by '|'); it wins ties
     char mods_code[512];  // game mods whose own modules (exefs/subsdkN) are loaded (runtime/mods.c; the same way)
 } Settings;
 
 extern Settings g_settings;
 
 // The frame rate mode in effect (hle/framepace.c): g_settings.fps_mode, or 1 (30 fps) while the thermal cap holds a
-// 60 or 40 / 45 fps mode down. What the pacer, the swap interval and the resolution go by; the menus show the setting.
+// 60, 40 / 45 or 120 fps mode down (and 2, 60 fps, for a 120 the screen or the game version can't run: framepace_120_ok).
+// What the pacer, the swap interval and the resolution go by; the menus show the setting.
 int fps_mode_now(void);
+// The frame rate a fixed mode runs at (20, 30, 40 / 45, 60, 120; Auto: 60) - fps_mode_now()'s
+int fps_mode_fps(void);
+// 120 fps can run here: game version 1.8.2 or 1.9.0 (or none loaded yet: the start screen) and a screen that offers
+// 110 Hz or more (Video > Frame rate offers it only then)
+bool framepace_120_ok(void);
 void framepace_thermal_sample(int thermal, float headroom);  // (once a second, from the activity: platform/android.c)
 void settings_load(void);
 void settings_save(void);

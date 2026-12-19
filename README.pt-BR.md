@@ -14,7 +14,7 @@ O projeto parte do motor do **[LAS Recomp](https://github.com/peiikai/LASRecomp)
 > [!WARNING]
 > **Beta.** Testado principalmente em um celular (POCO F7 Ultra, Adreno 830, driver Mesa Turnip). O desempenho e a
 > compatibilidade variam entre aparelhos; espere bugs, sobretudo em GPUs ainda não testadas fisicamente. Veja as
-> [notas da 0.6.4-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.6.4-beta) e as
+> [notas da 0.8.2-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.8.2-beta) e as
 > [notas de desenvolvimento](docs/BOTW-PORT.md).
 
 ## Plataforma suportada
@@ -140,6 +140,45 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
   agora usa o Savage Wind Co-op 0.3.5. Os outros jogadores aparecem como setas no minimapa e no mapa (Opções > Co-op >
   Jogadores no mapa). Um baú travado aberto para outro jogador é liberado depois de uns 20 s quando o item dele não
   chega, e o baú de ferro de santuário não flutua mais ao ser liberado.
+- **0.6.5:** mods do BCML (.bnp, Switch) são importados pela página Mods e mesclados com os seus arquivos do jogo a
+  cada início (#695, #708). Arquivos do Wii U (Cemu) num mod ficam de fora, com um aviso (#693). Cada mod mostra a
+  sua posição na ordem e setas para subir e descer (#699, #709). Uma página de Cheats com 7 cheats prontos para a
+  1.9.0 e arquivos de cheat do Atmosphere (#692). Vídeo > Cor (saturação, contraste, brilho) (#694). Saves resistem a
+  uma queda no meio do salvamento (#697). Anti zona morta nos analógicos e controles que o SDL não reconhece (#698,
+  #370). A 1.6.0 preenche telas largas com a proporção Livre (#702). O overlay mostra o driver que você escolheu
+  (#710). Cada versão também traz um APK com o nome do AnTuTu (#696, #684).
+- **0.7.0:** Vídeo > Taxa de quadros 120 em telas de 120 Hz (1.8.2 / 1.9.0); quente demais, desce primeiro para 60.
+  O co-op com o PC usa o Savage Wind Co-op 0.6 (#726), e o co-op não fecha mais com um mod do BCML ligado. A pasta de
+  dados do jogo aparece no app Arquivos do Android (#711, #600, #589). O cache de pipelines é um arquivo por driver, os
+  shaders são compilados no modo de ponto flutuante do sistema, e os pacotes de driver Qualcomm 891.x carregam no
+  Android 15. Mali: 32 janelas de memória aprendidas (#674, #607) e varyings lineares na tela na G1-Ultra (#706);
+  Maleoon: vertex bindings sem buracos (#643, #636). Estilos do overlay (só a taxa, fundo, cores), teclas para
+  controles em modo teclado (#675), o log gravado no HarmonyOS (#634). Cenas e conversas mantêm um só intervalo de
+  quadros até o fim (#678).
+- **0.7.1:** no co-op, os inimigos ganham mais vida quanto mais jogadores houver na sala (**Configurações >
+  Multijogador > Vida dos inimigos**, +50% por jogador extra no padrão, escolha do anfitrião; a mesma regra do Savage
+  Wind Co-op 0.6, então a escolha de um anfitrião no PC agora vale também no celular) (#733). Os celulares de uma sala
+  precisam da 0.7.1: um celular com a 0.7.0 não entra numa sala da 0.7.1.
+- **0.8.0:** Vídeo > Filtro de ampliação da imagem final (Vizinho mais próximo, Bilinear, Bicúbico, AMD FSR 1) e
+  Vídeo > Efeitos (bloom, profundidade de campo, oclusão de ambiente, luz de lampiões e tochas, raios de luz, cada um
+  ligado ou desligado); 1% Low no overlay de desempenho. As correções da lógica do jogo para taxas altas de quadros do
+  SavageWind (1.8.2 / 1.9.0) e o decodificador Yaz0 dele, menos travadinhas de CPU (Domínio Zora). Mali: a geometria
+  esticada do MaliSX2 e a cena preta depois de santuários (#607). Co-op: Savage Wind Co-op 0.6.3 / 0.6.4 com o PC
+  (tipo de golpe, armas dos inimigos), as correções de Feras Divinas e do avatar da 0.6.4. **Importar arquivo de
+  cheats** na aba Cheats (#735), mods de pasta com arquivos maiores (#725), pasta do jogo sem System/Version.txt
+  (#712), um botão do Discord. O modo Recompilado compila o código do jogo de novo uma vez.
+- **0.8.1:** correção do crash no Android 11 ao carregar driver customizado (#790, #786), do flicker do filtro bicúbico
+  na Mali-G720 (#784) e dos mods Switch AAMP rejeitados como Wii U (#793). Otimizações portadas do TOTKDroid 0.5.6-beta:
+  loader NSO via `mmap`, arena RomFS de 1 MB + busca binária de overlays e ícones, cache LRU de ícones touch, encoder
+  BC1→ASTC 4×4 rápido, `stage_set_fast` padrão, pré-rotação de swapchain na Mali, switches MHGU (`IPA+VSTRIM`),
+  workaround do erratum Arm r42–r47 3787671, fallback `VK_KHR_vertex_attribute_divisor`, saída 540p + escala do
+  compositor Display, além do cache de shaders do Mesa na pasta de cache do app (#783) e correções #752/#789/#782.
+  Atualizar da 0.8.0-beta não precisa recompilar o código do jogo.
+- **0.8.2:** correção da água branca/leitosa em lagos e oceanos na Mali e outras GPUs sem *heap import* (PanVK, Arm
+  Mali, Xclipse, Maleoon), mantendo o período de estabilização do Sync lag em 300 quadros após cada carregamento (e
+  preservando 30 quadros no Turnip/Adreno). `cache/panvk_cs_hangs.txt` agora é versionado pela string do driver PanVK,
+  limpando automaticamente bloqueios antigos ao atualizar para drivers mais novos (ex.: FristOneRR v4.0.1 / Mesa 27.0).
+  Atualizar da 0.8.0-beta / 0.8.1-beta não precisa recompilar o código do jogo.
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
   do menu de pausa pode ficar preto no driver padrão da Qualcomm; Link pode piscar no primeiro golpe no modo nativo;
   a chuva cai mais devagar que no console.
@@ -185,6 +224,10 @@ Desde a **0.2.12-beta**, enquanto você joga no mundo, os controles de toque mos
 
 1. Baixe o APK em [Releases](https://github.com/mamcjr/BOTWRecompAndroid/releases) e instale (Android 11+, ARM64 e
    Vulkan). Tenha a sua própria pasta extraída com `exefs` e `romfs`.
+   Cada release também tem um APK `-antutu`: o mesmo app com o nome de pacote do AnTuTu (`com.antutu.ABenchMark`), já
+   que alguns sistemas mantêm o clock da GPU mais alto para um benchmark (45 -> 60 fps num POCO X8 Pro com HyperOS,
+   [#684](https://github.com/mamcjr/BOTWRecompAndroid/issues/684)). Ele é instalado como outro app, com arquivos do
+   jogo, saves e configurações próprios, e não pode ser instalado enquanto o AnTuTu de verdade estiver.
 2. Em **Arquivos do jogo**, escolha **Código do jogo**: **Nativo (experimental)** dispensa a compilação no celular;
    **Recompilado** compila uma vez. Em **Arquivos do jogo**, escolha **Copiar** ou **Usar no lugar** e selecione a pasta
    extraída. Usar no lugar pede acesso a todos os arquivos do Android; mantenha a pasta no mesmo local. Copiar exige
@@ -196,15 +239,16 @@ Desde a **0.2.12-beta**, enquanto você joga no mundo, os controles de toque mos
    segure o ícone do app e escolha **Escolher driver** antes de iniciar o jogo.
 
 Ao atualizar de uma versão anterior à 0.6.0-beta, a tela inicial pede para compilar o código do jogo de novo uma vez.
-A atualização da 0.6.0-beta ou mais nova para a 0.6.4-beta reutiliza o código existente. Os shaders são compilados
-novamente uma vez, então os primeiros minutos podem ter travadinhas. Para relatar um problema, abra uma
+Ao atualizar para a 0.8.0-beta no modo Recompilado, o app pede para compilar o código do jogo de novo uma vez (novas correções
+da lógica do jogo); atualizar da 0.8.0-beta / 0.8.1-beta para a 0.8.2-beta não precisa recompilar. O modo Nativo não precisa. Vindo da 0.6.5-beta, os shaders são
+compilados novamente uma vez (o cache agora é um por driver), então os primeiros minutos podem ter travadinhas. Para relatar um problema, abra uma
 [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) com celular, GPU, driver, versão do jogo e um log de
 **Configurações > Arquivos > Salvar um arquivo de log**.
 
 ## Co-op (experimental)
 
 Até 4 celulares na mesma Hyrule, sem servidor nosso: os celulares conversam direto entre si. **Só na versão 1.9.0 do
-jogo**, e os celulares podem usar a versão 0.6.0-beta ou mais recente. É um port do lado do jogo do
+jogo**, e todos os celulares de uma sala precisam da versão 0.7.1-beta ou mais recente. É um port do lado do jogo do
 [SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop). Pode haver dessincronias.
 
 **Em cada celular, uma vez:**
@@ -241,9 +285,14 @@ save do convidado nunca é alterado enquanto ele está no mundo do anfitrião.
 clima, lua de sangue, cavalos, runas, flechas, fogo e grama, NPCs, as Feras Divinas e o castelo, labirintos de
 giroscópio e raios.
 
+**Vida dos inimigos:** os inimigos compartilhados ganham mais vida para cada jogador além do primeiro. O anfitrião
+escolhe quanto em **Configurações > Multijogador > Vida dos inimigos** (Desligado, de +25% a +200%; +50% no padrão:
+2 jogadores 1,5x, 4 jogadores 2,5x), e vale para todos na sala, PCs incluídos. A vida sobe quando alguém entra,
+mantendo o dano já feito, e só volta a descer quando a sala acaba.
+
 **Com um PC:** até quatro jogadores no mesmo Wi-Fi com a versão 1.9.0 do jogo em todos os aparelhos.
-No PC, use [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.0-beta.1 com
-[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.3.5 (a 0.3.0 e a 0.3.4 não conectam mais).
+No PC, use [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.1-beta.1 com
+[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.6.9.1 (da 0.6.0 à 0.6.9 também conectam; a 0.5.8.2 e as anteriores não conectam mais).
 
 1. **Celular hospeda:** carregue um save, abra **Configurações > Multijogador > Criar sala** e use o endereço e o código
    exibidos para entrar pelo menu Co-op do PC. Se deixar o campo vazio, o app gera um código. Celulares entram pela
@@ -271,11 +320,20 @@ O app ativa a supressão de ruído do Android quando o aparelho oferece esse efe
 Com o Android SDK / NDK, um celular no adb e o seu dump em `Dump/`:
 
 ```bash
-cd android/botwrecompandroid && ./gradlew assembleDebug    # o app
+cd android/botwrecompandroid && ./gradlew assembleStandardDebug    # o app
 android/build_gamelib.sh Dump/01007EF00011E000/exefs  # o código do jogo (cerca de uma hora)
 android/push_game.sh Dump/01007EF00011E000           # arquivos e código do jogo para o celular
 android/run_boot.sh 120                               # abre o jogo, log em android/out/boot.log
 ```
+
+O app tem dois flavors: `standard` (`com.botwrecomp.android`) e `antutu` (`com.antutu.ABenchMark`, versão com
+`-antutu`, #684). Os scripts `android/*.sh` aceitam `BOTW_PKG=com.antutu.ABenchMark` para o segundo.
+
+**Releases** levam os dois APKs. `./gradlew assembleRelease` gera os dois, assinados com a chave de
+`~/.botwrecompandroid/keystore.properties`: `app/build/outputs/apk/standard/release/app-standard-release.apk` como
+`BOTWRecompAndroid-<versão>.apk` e `app/build/outputs/apk/antutu/release/app-antutu-release.apk` como
+`BOTWRecompAndroid-<versão>-antutu.apk`. As notas dizem que o `-antutu` não pode ser instalado junto com o AnTuTu de
+verdade.
 
 ## Apoie o projeto
 

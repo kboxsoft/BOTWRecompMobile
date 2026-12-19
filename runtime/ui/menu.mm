@@ -27,7 +27,9 @@ extern "C" void coop_draw_overlay(void);
 #include "imgui_impl_vulkan.h"
 extern "C" bool vk_imgui_backend_init(void);  // runtime/nvn/vulkan/imgui_glue.cpp
 extern "C" bool vk_rendering_active(void);    // runtime/nvn/vulkan/rpcompat.c
-
+extern "C" bool vk_driver_is_turnip(void);   // runtime/nvn/vulkan/device.c (the GPU clock floor row)
+extern "C" bool vk_low_ram(void);                // runtime/nvn/vulkan/exec.c: RAM saving as the app started
+extern "C" bool vk_low_ram_auto(long *total_mb); // (what Automatic picks on this device)
 #endif
 
 extern "C" {
@@ -39,6 +41,9 @@ void controls_bindings_draw(float scale);  // controls_ui.mm
 #include "../input_bind.h"
 #include "../nvn/backend.h"
 #include "../paths.h"
+#include "../cheats.h"
+#include "../cheatvm.h"
+int vk_fg_status(const char **why);  // (vulkan/lsfg/lsfg_present.c: frame generation)
 bool framepace_thermal_capped(void);  // hle/framepace.c: the thermal cap holds 60 / 45 fps at 30 now
 #ifdef __ANDROID__  // (frame generation is Vulkan/Android only: BOTW_LSFG)
 int vk_fg_status(const char **why);  // (vulkan/lsfg/lsfg_present.c)
@@ -345,6 +350,7 @@ void menu_apply_window_requests(void *win) {
 
 // ------------------------------------------------------------------ render thread
 static bool g_inited, g_init_failed;
+static bool g_fonts_again;  // (letters the fonts lack were seen: the atlas built anew before the next frame - #791)
 float g_menu_init_h;
 static ImGuiContext *g_ctx;  // ours: the start screen (back to it after a reboot) has its own context
 static ImFont *g_font, *g_font_big;
@@ -419,20 +425,13 @@ static void style_init(void) {
 }
 
 
-#ifdef __APPLE__
-static void init(id<MTLDevice> dev) {
-#else
-static void init(void) {
-#endif
+// The menu context's fonts (again: built anew for new letters - a cheat file's names, #791; the old atlas cleared)
+static void fonts_build(ImGuiIO &io, bool again) {
     extern float g_menu_init_h;  // (the target's height: the v2 fonts are baked for its density)
-    IMGUI_CHECKVERSION();
-    g_ctx = ImGui::CreateContext();
-    ImGui::SetCurrentContext(g_ctx);
-    ImGuiIO &io = ImGui::GetIO();
-    io.ConfigDebugHighlightIdConflicts = false;  // (a message for programmers: not over a player's menu)
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
-    io.IniFilename = NULL;
+    g_font = g_font_big = g_menu_font = g_menu_font_big = NULL;
+#ifdef __ANDROID__
+    g_overlay_font = NULL;
+#endif
     ImFontConfig cfg;
     cfg.OversampleH = 2;
     const char *paths[] = {"/System/Library/Fonts/Avenir Next.ttc", "/System/Library/Fonts/Helvetica.ttc",
@@ -456,8 +455,9 @@ static void init(void) {
     }
     // option_rows / ui::text need Karla (Esc in-game menu on macOS too — was Android-only and left a stale
     // launcher Ctx pointing at freed ImFont*, SIGSEGV in AddText at ~0xa)
-    ui::add_fonts(io.Fonts, ui::px_per_dp(g_menu_init_h > 0 ? g_menu_init_h : 1080.0f));
+    ui::add_fonts(io.Fonts, ui::px_per_dp(g_menu_init_h > 0 ? g_menu_init_h : 1080.0f), again);
 #ifdef __ANDROID__
+
     for (const char *p : {"/system/fonts/RobotoStatic-Regular.ttf", "/system/fonts/Roboto-Regular.ttf"}) {
         if (FILE *f = fopen(p, "rb")) fclose(f);
         else continue;
@@ -473,7 +473,23 @@ static void init(void) {
         io.Fonts->Clear();
         ui::forget_context(g_ctx);  // Karla face* pointed into the cleared atlas
         g_font = g_font_big = g_menu_font = g_menu_font_big = io.Fonts->AddFontDefault();
-    }
+    } else io.Fonts->ClearInputData();  // (free per-face font file buffers once the atlas is built: CJK .ttc is ~20 MB each)
+}
+
+#ifdef __APPLE__
+static void init(id<MTLDevice> dev) {
+#else
+static void init(void) {
+#endif
+    IMGUI_CHECKVERSION();
+    g_ctx = ImGui::CreateContext();
+    ImGui::SetCurrentContext(g_ctx);
+    ImGuiIO &io = ImGui::GetIO();
+    io.ConfigDebugHighlightIdConflicts = false;  // (a message for programmers: not over a player's menu)
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+    io.IniFilename = NULL;
+    fonts_build(io, false);
     style_init();
 #ifdef __APPLE__
     ImGui_ImplMetal_Init(dev);
@@ -503,10 +519,14 @@ static void drain_events(ImGuiIO &io) {
         case QEvent::ANALOG: io.AddKeyAnalogEvent(q.key, q.value > 0.1f, q.value); break;
         // (a finger: ImGui's touch source - it gives the item a frame under the pointer before the press; a tab,
         // which needs to have been hovered the frame before (overlap), ignored quick taps as a mouse's clicks)
-        case QEvent::MOUSE_POS:
+        case QEvent::MOUSE_POS: {
+            // (the window's pixels; the menus are drawn at the window images' size, smaller with Output resolution's
+            // "Scaling to the screen: Display" - nvn/vulkan/device.c swap_size)
+            float k = g_screen_h_px > 0 && io.DisplaySize.y > 0 ? io.DisplaySize.y / (float)g_screen_h_px : 1.0f;
             io.AddMouseSourceEvent(q.touch ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
-            io.AddMousePosEvent(q.x, q.y);
+            io.AddMousePosEvent(q.x * k, q.y * k);
             break;
+        }
         case QEvent::MOUSE_BUTTON:
             io.AddMouseSourceEvent(q.touch ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
             io.AddMouseButtonEvent(q.button, q.down);
@@ -585,6 +605,9 @@ extern "C" void renderer_get_scene_scale(float *sx, float *sy);  // (vulkan/text
 extern "C" void renderer_get_scale(float *sx, float *sy);        // (the final image's)
 extern "C" int input_pad_family(void);  // runtime/hle/input.c
 extern "C" double output_scale_dynamic_factor(void);
+#ifdef __ANDROID__
+extern "C" bool vk_present_scaled(void);  // (vulkan/exec.c: the last present scaled the final image up - Scaling filter)
+#endif
 
 static void tab_display(void) {
     float scale = ImGui::GetFontSize() / 34;
@@ -610,27 +633,36 @@ static void tab_display(void) {
 #ifdef __ANDROID__
     opt_toggle("Show FPS", &g_settings.show_fps, false,
                "Shows the performance overlay: the frame rate and how the phone is doing. Drag it with a finger to move it; "
-               "double-tap it to switch compact / detailed.");
-    // (folded by default: nine rows under Show FPS crowded the page. The what-it-shows rows only for the detailed
-    // style - the compact line always shows the same five readings)
+               "double-tap it to switch detailed / compact / frame rate only.");
+    // (folded by default: nine rows under Show FPS crowded the page. The what-it-shows rows: the detailed style's six,
+    // the compact line's three - frame rate, memory, temperatures; the frame rate alone has none)
     static bool overlay_open;
     if (g_settings.show_fps) {  // (ui/perf_overlay.mm; LASRecompAndroid's, with Swap2-Native's overlay's settings)
         opt_indent(1);
         if (opt_action("Overlay settings", overlay_open ? "Hide" : "Show",
-                       "The overlay's style, size and opacity, and what the detailed style shows."))
+                       "The overlay's style, size, opacity and background, and what it shows."))
             overlay_open = !overlay_open;
     }
     if (g_settings.show_fps && overlay_open) {
-        static const char *styles[] = {"Detailed", "Compact"};
-        opt_choice("Overlay style", &g_settings.overlay_style, styles, 2, 0,
+        static const char *styles[] = {"Detailed", "Compact", "Frame rate only"};
+        if (g_settings.overlay_style < 0 || g_settings.overlay_style > 2) g_settings.overlay_style = 0;
+        opt_choice("Overlay style", &g_settings.overlay_style, styles, 3, 0,
                    "Detailed: the GPU, frame rate and frame time with 48 s charts, CPU clock caps, temperatures, battery, "
-                   "free memory and thermal state. Compact: one line - frame rate, frame time, RAM and temperatures. "
-                   "Double-tap the overlay to switch; drag it to move it.");
+                   "free memory and thermal state. Compact: one line - frame rate, frame time, RAM and temperatures, each "
+                   "of them can be hidden below. Frame rate only: just the number. Double-tap the overlay to switch; drag "
+                   "it to move it.");
         if (g_settings.overlay_scale < 40 || g_settings.overlay_scale > 150) g_settings.overlay_scale = 75;
         if (g_settings.overlay_opacity < 20 || g_settings.overlay_opacity > 100) g_settings.overlay_opacity = 100;
+        if (g_settings.overlay_bg < 0 || g_settings.overlay_bg > 100) g_settings.overlay_bg = 100;
         opt_int("Overlay size", &g_settings.overlay_scale, 40, 150, 5, 75, "%d%%", "How big the overlay's text is.");
         opt_int("Overlay opacity", &g_settings.overlay_opacity, 20, 100, 5, 100, "%d%%",
                 "How see-through the overlay is: lower lets more of the game show through.");
+        opt_int("Overlay background", &g_settings.overlay_bg, 0, 100, 10, 100, "%d%%",
+                "The panel behind the text: 0% leaves the text alone over the game, with a dark outline to keep it "
+                "readable. The opacity above still applies to all of it.");
+        opt_toggle("Color the frame rate", &g_settings.overlay_fps_color, false,
+                   "The frame rate in green while it holds the rate chosen in Frame rate, yellow a little below it, red "
+                   "well below it.");
         static const struct { int bit; const char *label, *desc; } items[] = {
             {OVERLAY_FPS, "Frame rate and frame time", "The game's frames a second and the time of one; with frame "
                                                        "generation, the game's > the shown rate."},
@@ -641,12 +673,23 @@ static void tab_display(void) {
             {OVERLAY_BATTERY, "Battery and temperatures", "The SoC's and the battery's temperature, and the battery's level."},
             {OVERLAY_MEMORY, "Memory", "The game's memory (and its chart) and the phone's free memory."},
         };
-        if (g_settings.overlay_style == 0)
+        if (g_settings.overlay_style != 2)
             for (const auto &it : items) {
+                if (g_settings.overlay_style == 1 && !(it.bit & (OVERLAY_FPS | OVERLAY_BATTERY | OVERLAY_MEMORY)))
+                    continue;  // (not on the compact line)
                 bool on = (g_settings.overlay_items & it.bit) != 0;
                 if (opt_toggle(it.label, &on, true, it.desc))
                     g_settings.overlay_items = on ? g_settings.overlay_items | it.bit : g_settings.overlay_items & ~it.bit;
             }
+        if (g_settings.overlay_style != 2) {  // (detailed and compact - the line shows it after the frame time - and off
+                                              // by default: settings.h)
+            bool on = (g_settings.overlay_items & OVERLAY_LOW1) != 0;
+            if (opt_toggle("1% Low", &on, false,
+                           "The frame rate of the slowest 1% of the game's frames over the last 10 s: it drops with the "
+                           "stutters a steady average hides. Shows -- until 100 frames; starts over after the menu, the "
+                           "background or a restart."))
+                g_settings.overlay_items = on ? g_settings.overlay_items | OVERLAY_LOW1 : g_settings.overlay_items & ~OVERLAY_LOW1;
+        }
     }
     if (g_settings.show_fps) opt_indent(-1);
 #else
@@ -656,37 +699,65 @@ static void tab_display(void) {
     opt_toggle("Touch controls", &g_settings.touch_controls, false,
                "On-screen buttons and stick while no controller is connected. The back button opens this menu.");
     {
-        // 1.8.2: up to 60 (hle/framepace.c keeps the game's clock right at any rate). 1.0.0 / 1.6.0 never run above
-        // 30 - their frame loop picks 2 or 3 vsyncs - so a 60 there counts as 30. (On the start screen the version
-        // isn't loaded yet: the 1.8.2 choices.)
+        // 1.8.2: up to 60 (hle/framepace.c keeps the game's clock right at any rate), and 120 on a screen that has it
+        // (framepace_120_ok). 1.0.0 / 1.6.0 never run above 30 - their frame loop picks 2 or 3 vsyncs - so a 60 there
+        // counts as 30. (On the start screen the version isn't loaded yet: the 1.8.2 choices.)
         extern int g_game_version;
         bool sixty = g_game_version == 0 || g_game_version >= 182;
-        if (!sixty && (g_settings.fps_mode == 2 || g_settings.fps_mode == 4)) g_settings.fps_mode = 1;
-        // display order -> fps_mode (20 and 45 fps came later, 3 and 4, after the ini's values)
+        bool hi = sixty && framepace_120_ok();
+        int m = g_settings.fps_mode;
+        if (!sixty && (m == 2 || m == 4 || m == 5)) g_settings.fps_mode = 1;
+        // display order -> fps_mode (20 and 45 fps came later, 3 and 4, after the ini's values; 120 later still, 5)
         static const char *fr[] = {"Auto (20 / 30)", "20 fps", "30 fps"};
-        static const char *fr60[] = {"Auto (30 / 60)", "20 fps", "30 fps", "40 / 45 fps", "60 fps"};
-        static const int fr_mode[] = {0, 3, 1, 4, 2};
+        static const char *fr60[] = {"Auto (30 / 60)", "20 fps", "30 fps", "40 / 45 fps", "60 fps", "120 fps"};
+        static const int fr_mode[] = {0, 3, 1, 4, 2, 5};
+        int n = !sixty ? 3 : hi ? 6 : 5;
         int fi = 0;
-        for (int i = 0; i < 5; i++) if (fr_mode[i] == g_settings.fps_mode) fi = i;
-        if (!sixty && fi > 2) fi = 2;
-        if (opt_choice("Frame rate", &fi, sixty ? fr60 : fr, sixty ? 5 : 3, 2,
-                       sixty ? "Auto: 60 fps where your device keeps up, 30 where it doesn't (the game's clock stays right "
+        for (int i = 0; i < 6; i++) if (fr_mode[i] == g_settings.fps_mode) fi = i;
+        if (fi >= n) fi = !sixty ? 2 : 4;  // (120 where it can't run: it runs as 60, fps_mode_now)
+        char frd[1400];
+        snprintf(frd, sizeof frd, "%s%s%s", tr("Auto: 60 fps where your device keeps up, 30 where it doesn't (the game's clock stays right "
                                "either way). 20 fps: for slower devices - steady, and the coolest. 30 fps: steady and "
                                "cooler - the phone heats less. 40 / 45 fps: between the two, at the rate your screen shows "
                                "evenly - 40 on a 120 Hz screen, 45 on a 90 Hz one (30 on a 60 Hz one). 60 fps: always aims for 60 "
-                               "(game versions 1.8.2 and 1.9.0; 1.0.0 and 1.6.0 run at 30)."
+                               "(game versions 1.8.2 and 1.9.0; 1.0.0 and 1.6.0 run at 30)."), hi ? " " : "",
+                 hi ? tr("120 fps: for screens of 120 Hz, as smooth as it gets - twice 60's work, so the phone heats and "
+                         "drains faster, and most phones only hold it in lighter places. Menus, cutscenes and videos stay "
+                         "at 30.") : "");
+        if (opt_choice("Frame rate", &fi, sixty ? fr60 : fr, n, 2,
+                       sixty ? frd
                              : "Auto: the game picks, as on the Switch, and drops to 20 fps where a frame doesn't fit in "
                                "30. 20 fps: always 20, for slower devices. 30 fps: always 30 - where a frame takes longer, "
                                "the game runs slightly slower instead of dropping to 20."))
             g_settings.fps_mode = fr_mode[fi];
-        if (sixty && (g_settings.fps_mode == 2 || g_settings.fps_mode == 4)) {  // (hle/framepace.c fps_mode_now)
+        m = g_settings.fps_mode;
+        if (sixty && (m == 2 || m == 4 || m == 5)) {  // (hle/framepace.c fps_mode_now)
             opt_toggle("30 fps when the phone overheats", &g_settings.thermal_cap, true,
-                       framepace_thermal_capped()
+                       m == 5 ? (framepace_thermal_capped()  // (hle/framepace.c: 120 steps to 60 first)
+                                     ? "On now: Android says the phone is too hot, so the game runs at 60 fps (30 if it stays "
+                                       "too hot a minute more) until it has cooled for 30 seconds, then at 120 again."
+                                     : "While Android says the phone is too hot (its thermal status, or the heat it expects in "
+                                       "the next seconds), 60 fps instead of 120, and 30 if it stays too hot a minute more; "
+                                       "120 again once it has cooled for 30 seconds.")
+                       : framepace_thermal_capped()
                            ? "On now: Android says the phone is too hot, so the game runs at 30 fps until it has cooled for 30 "
                              "seconds, then at the chosen rate again."
                            : "While Android says the phone is too hot (its thermal status, or the heat it expects in the next "
                              "seconds), 30 fps instead of a frame rate that jumps as the clocks drop; the chosen one again "
                              "once it has cooled for 30 seconds.");
+        }
+        if (vk_driver_is_turnip()) {  // (vulkan/gpu_floor.c: KGSL, Turnip on an Adreno only)
+            static const char *fl[] = {"Off", "Auto", "On"};
+            static const int fl_mode[] = {0, 2, 1};  // (settings.h gpu_floor: 0 off, 1 on, 2 auto)
+            int gi = 0;
+            for (int i = 0; i < 3; i++) if (fl_mode[i] == g_settings.gpu_floor) gi = i;
+            if (opt_choice("GPU clock floor", &gi, fl, 3, 0,
+                           "Keeps the GPU's clock up so a frame doesn't cost more GPU time because the clock had dropped "
+                           "while the GPU idled between frames. Auto: only while frames miss their deadline. On: always "
+                           "while the game runs. Off (default): the GPU's own governor - the clock is what heats the phone "
+                           "and drains the battery, so On and Auto cost both. Applies at once. Adreno GPUs with the "
+                           "Turnip driver."))
+                g_settings.gpu_floor = fl_mode[gi];
         }
         if (sixty)
             opt_toggle("Cutscenes at 60 fps (experimental)", &g_settings.event_fps_unlock, false,
@@ -698,6 +769,29 @@ static void tab_display(void) {
                "The game's shadows: of the sun, of Link and of everything around. Off: none are drawn - the picture is "
                "flatter and evenly lit, for a little less GPU work each frame; only worth it on a phone at its limit. "
                "Applies at once.");
+    {   // Effects (settings.h; vulkan/effects.h): the game's post effects, each one drawn or left out. Folded by default
+        static bool fx_open;
+        opt_indent(1);
+        if (opt_action("Effects", fx_open ? "Hide" : "Show",
+                       "The game's light and blur effects, each one on or off: turned off, it isn't drawn - a plainer "
+                       "picture for less GPU work. For phones that can't keep up, Mali ones above all. Applies at once."))
+            fx_open = !fx_open;
+        if (fx_open) {
+            opt_toggle("Bloom", &g_settings.bloom, true,
+                       "The glow around bright things: the sun, fire, glowing eyes and lit Sheikah blue. Off: no glow.");
+            opt_toggle("Depth of field", &g_settings.depth_of_field, true,
+                       "The blur over faraway places. Off: the distance is as sharp as what's near.");
+            opt_toggle("Ambient occlusion", &g_settings.ambient_occlusion, true,
+                       "The soft darkening in corners, under rocks and where things meet the ground. Off: flatter, a "
+                       "little brighter.");
+            opt_toggle("Lamp and torch light", &g_settings.local_lights, true,
+                       "The light that lamps, torches and fires cast on what's around them. Off: the flames still glow, "
+                       "but don't light their surroundings.");
+            opt_toggle("Light shafts", &g_settings.light_shafts, true,
+                       "The beams of light through trees, clouds and openings.");
+        }
+        opt_indent(-1);
+    }
     {   // Frame generation (vulkan/lsfg/lsfg_present.c): Lossless Scaling's LSFG with the player's own Lossless.dll
         const char *why = "";
         int st = vk_fg_status(&why);
@@ -810,10 +904,10 @@ static void tab_display(void) {
         if (opt_choice("Upscaler", &ui, ups, NUP, UP_DEFAULT, ud)) g_settings.upscaler = up_mode[ui];
     }
     {   // the final image's lines (nvn/output_scale.c): the screen's, or fewer, scaled up to it when presented
-        static const char *outs[] = {"Auto", "Screen", "1080p", "900p", "720p"};
-        static const int out_lines[] = {OUT_AUTO, 0, 1080, 900, 720};
+        static const char *outs[] = {"Auto", "Screen", "1080p", "900p", "720p", "540p"};
+        static const int out_lines[] = {OUT_AUTO, 0, 1080, 900, 720, 540};
         int oi = 1;
-        for (int i = 0; i < 5; i++) if (out_lines[i] == g_settings.out_lines) oi = i;
+        for (int i = 0; i < 6; i++) if (out_lines[i] == g_settings.out_lines) oi = i;
         float ox, oy;
         renderer_get_scale(&ox, &oy);
         char od[1280];
@@ -834,13 +928,75 @@ static void tab_display(void) {
 #else
         enum { OUT_DEFAULT = 1 };
 #endif
-        if (opt_choice("Output resolution", &oi, outs, 5, OUT_DEFAULT, od, false)) g_settings.out_lines = out_lines[oi];
+        if (opt_choice("Output resolution", &oi, outs, 6, OUT_DEFAULT, od, false)) g_settings.out_lines = out_lines[oi];
+#ifdef __ANDROID__
+        {   // who scales that image up to the screen (nvn/vulkan/device.c swap_size): the GPU's last pass, or the display
+            static const char *scalers[] = {"GPU", "Display"};
+            int si = g_settings.out_display ? 1 : 0;
+            if (g_settings.out_lines == 0) opt_disable_next();  // (Screen: nothing to scale)
+            if (opt_choice("Scaling to the screen", &si, scalers, 2, 0,
+                           "How Output resolution's image is scaled up to the screen. GPU: in the game's last pass, at "
+                           "the screen's resolution. Display: the screen's own hardware scales it, so the last pass and "
+                           "the menus are drawn with fewer pixels and the GPU has a little more room (about 3% on a "
+                           "Mali-G68 at 540p). The menus and touch controls look a little softer. Only applies when "
+                           "Output resolution has fewer lines than the screen.", false))
+                g_settings.out_display = si == 1;
+        }
+#endif
     }
+#ifdef __ANDROID__
+    {   // the GPU's resize of that image to the screen (nvn/vulkan/exec.c vk_present_draw): the present's own filter
+        static const char *filters[] = {"Nearest neighbor", "Bilinear", "Bicubic", "AMD FSR 1"};
+        static const int filter_id[] = {SCALE_FILTER_NEAREST, SCALE_FILTER_BILINEAR, SCALE_FILTER_BICUBIC, SCALE_FILTER_FSR1};
+        enum { NFILTER = sizeof filter_id / sizeof filter_id[0], FILTER_DEFAULT = 1 };  // (Bilinear: settings.c)
+        int fi = FILTER_DEFAULT;
+        for (int i = 0; i < NFILTER; i++) if (filter_id[i] == g_settings.scale_filter) fi = i;
+        const char *fd = "How the GPU resizes the final image - the 3D scene and the HUD - to the screen when Output "
+                         "resolution has fewer lines than it. Bilinear: smooth, the default. Bicubic: sharper edges and "
+                         "text, more GPU work: about 0.5 ms a frame on a Snapdragon 8 Elite at 2560 x 1440 from 720p, "
+                         "about 1 ms from 1080p (its Auto), but about 8 ms on a Mali-G68 at 1920 x 1080 (12.3 to 11.3 fps). "
+                         "Nearest neighbor: no smoothing, hard pixels, uneven at most sizes. AMD FSR 1: AMD FidelityFX's "
+                         "edge-aware upscaling and sharpening, the sharpest, two more passes over the whole screen: about 2 "
+                         "ms on a Snapdragon 8 Elite at 2560 x 1440 from 720p, about 4 ms from 1080p (its Auto), but about "
+                         "14 ms on a Mali-G68 at 1920 x 1080, where it lowers the frame rate (12.4 to 10.5 fps). The 3D "
+                         "scene's own upscale is the Upscaler's.";
+        // (BOTW 1.9.0, Native, Great Plateau, A/B in one run, 13/12: POCO F7 Ultra, Turnip, 720p output - the final
+        // draw 0.10 ms bilinear / 0.48 bicubic, EASU + RCAS 1.7 ms, 59 fps either way; Redmi Note 12 Pro+, Mali-G68
+        // r32p1, 720p output: bicubic +7.8 ms, FSR 1 +14 ms, nearest and bilinear within noise. 14/12, POCO, Output
+        // Auto = 1080p: bicubic ~1.1 ms (2400 x 1080 -> 3200 x 1440 unlocked: ~1.4), EASU + RCAS ~3.8 ms (5.5-6.4),
+        // GPU profile of single frames; the whole frame's GPU time in the A/B rose less (bicubic +0.04-0.23 ms, FSR 1
+        // +0.3-1.3 ms); 57-59 fps either way, CPU-bound. With frame generation each game frame is drawn twice.)
+        char fdm[2048];
+        if (!vk_present_scaled()) {  // (drawn 1:1: the present's bilinear, the choice kept)
+            snprintf(fdm, sizeof fdm, "%s\n\n%s", tr(fd), tr("Not used now: the final image already has your screen's resolution."));
+            fd = fdm;
+            opt_disable_next();
+        }
+        if (opt_choice("Scaling filter", &fi, filters, NFILTER, FILTER_DEFAULT, fd, false))
+            g_settings.scale_filter = filter_id[fi];
+    }
+#endif
     static const char *aa[] = {"Off", "SMAA", "FXAA"};
     opt_choice("Anti-aliasing", &g_settings.antialias, aa, 3, AA_OFF,
                "Smooths jagged edges of the game image before it is scaled to the window. SMAA: finds the edges and "
                "blends only along them, so textures stay sharp. FXAA: a single, cheaper pass that also softens the image "
                "a little. Most useful at a lower internal resolution.");
+    opt_section("Color");
+    {   // (rounded to the step: a slider's float must come back to exactly 1 for the pass to be skipped)
+        float sat = g_settings.color_saturation, con = g_settings.color_contrast, bri = g_settings.color_brightness;
+        if (opt_slider("Saturation", &sat, 0.5f, 1.5f, 0.05f, 1.0f, "%.2f",
+                       "How vivid the colors are. 1.00 is the game's own; lower is paler, higher is richer. "
+                       "Applies to the final image."))
+            g_settings.color_saturation = roundf(sat * 100) / 100;
+        if (opt_slider("Contrast", &con, 0.8f, 1.3f, 0.05f, 1.0f, "%.2f",
+                       "The gap between dark and light. 1.00 is the game's own; higher deepens the shadows and "
+                       "brightens the lights."))
+            g_settings.color_contrast = roundf(con * 100) / 100;
+        if (opt_slider("Brightness", &bri, 0.8f, 1.2f, 0.05f, 1.0f, "%.2f",
+                       "Lifts or lowers the midtones without clipping black and white. 1.00 is the game's own. "
+                       "With all three at 1.00 this costs nothing."))
+            g_settings.color_brightness = roundf(bri * 100) / 100;
+    }
 #ifdef __ANDROID__
     opt_toggle("Sync lag", &g_settings.sync_lag, true,
                "The game starts its next frame while the GPU still finishes the last one: a few more fps. What the game reads "
@@ -911,6 +1067,59 @@ static void tab_audio(void) {
     opt_toggle("Movie audio", &g_settings.movie_audio, true,
                "Sound in the game's movies (cutscenes played as video). Applies the next time a movie starts.");
     coop_voice_audio_options();
+    opt_end();
+}
+
+// Cheats (runtime/cheats.h, coop_cheats.inc): 1.9.0 only, in game only, off at every start and in a co-op room
+extern "C" bool coop_net_on(void);
+#ifdef __ANDROID__
+extern "C" void cheats_import_draw(void);
+#endif
+static void tab_cheats(void) {
+    opt_begin("##cheats", ImGui::GetFontSize() / 34);
+    opt_page("Cheats", "Change the game's rules while you play. They turn off when the app closes.", "Experimental");
+    if (coop_net_on()) ui::notice("Cheats are off while you are in a co-op room.");
+    static const char *const sections[] = {"Link", "Enemies", "Items", "World"};  // (in this order; cheats.h's table)
+    for (const char *sec : sections) {
+        bool header = false;
+        for (int i = 0; i < CHEAT_COUNT; i++) {
+            const RtCheatInfo *ci = rt_cheat_info(i);
+            if (!ci || strcmp(ci->section, sec) || !rt_cheat_available(i)) continue;
+            if (!header) opt_section(sec), header = true;
+            bool v = rt_cheat_on(i);
+            if (opt_toggle(ci->name, &v, false, ci->help)) rt_cheat_set(i, v);
+        }
+    }
+    // The cheat file of this game build (runtime/cheatvm.c): its entries as they are named in it (tr() leaves what it
+    // doesn't know as it is). A name twice in a file gets a row of its own (the id: its place).
+    opt_section("Cheat file");
+    if (!cheatvm_loaded()) {
+        char d[1500], more[1300];
+        snprintf(more, sizeof more, tr("Folder: %s"), cheatvm_folder());
+        snprintf(d, sizeof d, "%s ", tr("Put a cheat file named after the game's build ID in the cheats folder."));
+        size_t n = strlen(d);
+        n += (size_t)snprintf(d + n, sizeof d - n, "%s ", more);
+        snprintf(d + n, sizeof d - n, tr("File name: %s.txt"), cheatvm_build_id());
+        opt_info("No cheat file for this game version", NULL, d);
+    }
+    if (cheatvm_moved_from()[0])  // (a file made for another version: runtime/cheatreloc.h)
+        opt_info("Cheat file moved from another game version", cheatvm_moved_from(),
+                 "The code around each address was compared with that version's: a cheat runs only where it is the same "
+                 "code. The others are off, with the reason. Addresses on the heap can't be moved.");
+    for (int i = 0; i < cheatvm_count(); i++) {
+        const char *why = "";
+        bool usable = cheatvm_usable(i, &why), v = cheatvm_on(i);
+        char d[200] = "";
+        if (!usable) snprintf(d, sizeof d, tr("Can't run: %s"), why), opt_disable_next();
+        else if (cheatvm_moved(i) == 2) snprintf(d, sizeof d, "%s", tr("Moved: the offsets inside objects it reaches through pointers were not checked."));
+        ImGui::PushID(i);
+        if (i18n_want_glyphs(cheatvm_name(i))) g_fonts_again = true;  // (its letters: the fonts have only the menu's, #791)
+        if (opt_toggle(cheatvm_name(i), &v, false, d)) cheatvm_set(i, v);
+        ImGui::PopID();
+    }
+#ifdef __ANDROID__  // (the system file picker: where the app's folder can't be copied into, #735, #728 - ui/mods_tab.mm)
+    cheats_import_draw();
+#endif
     opt_end();
 }
 
@@ -1208,6 +1417,7 @@ static void settings_page(int id, float scale, bool in_game, void (*prelaunch)(f
     case 1: tab_audio(); break;
     case 8: tab_about(); break;
     case 9: tab_quit(scale, in_game); break;
+    case 12: tab_cheats(); break;
 #ifdef __ANDROID__
     case 10: mods_tab_draw(scale); break;  // (ui/mods_tab.mm)
     case 11: coop_menu_draw(scale, in_game); break;  // (ui/coop_menu.mm: co-op, 1.9.0 only)
@@ -1227,14 +1437,16 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     int ntabs = 0;
     if (prelaunch) tabs[ntabs++] = {"Prelaunch", -1, true};
     // ids (test hooks: LARECOMP_MENU_TAB) as in LAS Recomp, whose game-specific tabs (2-7) are gone
-    static const char *names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods", "Multiplayer"};
+    static const char *names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods", "Multiplayer",
+                                  "Cheats"};
 #ifdef __ANDROID__
-    static const int order[] = {0, 1, 8, 10, 11, 9};  // Video, Audio, Controls, Mods (runtime/mods.c), Multiplayer, Quit
+    static const int order[] = {0, 1, 8, 10, 11, 12, 9};  // Video, Audio, Controls, Mods (runtime/mods.c), Multiplayer, Cheats, Quit
 #else
-    static const int order[] = {8, 0, 1, 9};  // Controls, Video, Audio, Quit
+    static const int order[] = {8, 0, 1, 12, 9};  // Controls, Video, Audio, Cheats, Quit
 #endif
     for (int i : order)  // (Quit: in game only - the start screen has its own QUIT)
         if (i != 9 || !prelaunch) {
+            if (i == 12 && (prelaunch || !in_game || !(rt_cheats_available() || cheatvm_loaded()))) continue;  // (cheats: in game; the built-in ones 1.9.0 only, a cheat file any version)
 #ifdef __ANDROID__
             if (i == 11 && !coop_menu_available()) continue;  // (co-op: 1.9.0 only)
 #endif
@@ -1286,11 +1498,19 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
         float tx = c0.x + crest + 17 * k, ty = A.y + ht + (inner - id_h) * 0.5f;
         text(wdl, F_APP, ImVec2(tx, ty), col::app_label, "BOTWRecompAndroid", 0, 0, 1.2f);
         text(wdl, F_HEADER, ImVec2(tx, ty + lab_h + 2 * k), col::text_primary, tr("Settings"), 0, 0, -0.7f);
+        // the project's Discord server at the right end, the session before it
+        float right_x = B.x - hx, sy = A.y + ht + inner * 0.5f;
+        {
+            float dh = fminf(40 * k, inner);
+            ImVec2 dsz = discord_size(dh);
+            if (discord_button(ImVec2(right_x - dsz.x, sy - dh * 0.5f), dh)) SDL_OpenURL(DISCORD_INVITE);
+            right_x -= dsz.x + 20 * k;
+        }
         if (!nar) {
             const char *sess = tr(in_game ? "Game in progress" : "Before playing");
-            float sw = text_size(F_SESSION, sess).x, sy = A.y + ht + inner * 0.5f;
-            text(wdl, F_SESSION, ImVec2(B.x - hx - sw, sy - size(F_SESSION) * 0.5f), col::session_text, sess);
-            wdl->AddCircleFilled(ImVec2(B.x - hx - sw - 8 * k - 3.5f * k, sy), 3.5f * k, col::status_online, 12);
+            float sw = text_size(F_SESSION, sess).x;
+            text(wdl, F_SESSION, ImVec2(right_x - sw, sy - size(F_SESSION) * 0.5f), col::session_text, sess);
+            wdl->AddCircleFilled(ImVec2(right_x - sw - 8 * k - 3.5f * k, sy), 3.5f * k, col::status_online, 12);
         }
         wdl->AddLine(ImVec2(wp.x, A.y + head_h), ImVec2(wp.x + ws.x, A.y + head_h), col::header_border, fmaxf(1, k));
     }
@@ -1326,7 +1546,7 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
             const char *nm = tr(t.id == -1 ? "Files" : t.name);
             // (the approved Sheikah icon before the name: Files, Video, Audio, Controls - touch -, Mods, Multiplayer, Quit)
             SheikahIcon ti = t.id == -1 ? S_FILES : t.id == 0 ? S_VIDEO : t.id == 1 ? S_AUDIO : t.id == 8 ? S_TOUCH
-                           : t.id == 10 ? S_MODS : t.id == 11 ? S_MULTIPLAYER : t.id == 9 ? S_EXIT : S_NONE;
+                           : t.id == 10 ? S_MODS : t.id == 11 ? S_MULTIPLAYER : t.id == 12 ? S_SETTINGS : t.id == 9 ? S_EXIT : S_NONE;
             float iw = ti != S_NONE ? (32 + 10) * k : 0;
             float tw = text_size(F_TAB, nm).x + 40 * k + iw;
             ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + tw, a.y + tab_h);
@@ -1585,6 +1805,17 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         ImGui::GetStyle().ScaleAllSizes(scale);
         style_scale = scale;
     }
+#ifdef __ANDROID__
+    // (new letters: the atlas built again and uploaded - the backend waits for the queue, which only this, the render
+    // thread, submits to, before it frees the old texture; once per cheat file with new letters)
+    if (g_fonts_again) {
+        g_fonts_again = false;
+        io.Fonts->Clear();
+        fonts_build(io, true);
+        ImGui_ImplVulkan_CreateFontsTexture();
+        LOG("[ui] menu fonts built again for new letters\n");
+    }
+#endif
 #ifdef __APPLE__
     ImGui_ImplMetal_NewFrame(rp);
 #else
@@ -1594,10 +1825,10 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 
 #ifdef __ANDROID__
     // (the full performance overlay: ui/perf_overlay.mm - hidden while the menu is open, as the touch controls: through
-    // the menu's translucent panel it showed behind the options, #142)
-    if (g_settings.show_fps && !g_open.load()) {
-        extern void perf_overlay_draw(ImVec2 display, float scale);
-        perf_overlay_draw(io.DisplaySize, scale);
+    // the menu's translucent panel it showed behind the options, #142 - it still hears of the menu: its 1% low starts over)
+    if (g_settings.show_fps) {
+        extern void perf_overlay_draw(ImVec2 display, float scale, bool menu_open);
+        perf_overlay_draw(io.DisplaySize, scale, g_open.load());
     }
 #else
     if (g_settings.show_fps) {
