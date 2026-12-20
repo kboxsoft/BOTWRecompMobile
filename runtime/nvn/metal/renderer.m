@@ -2546,6 +2546,25 @@ static id<MTLSamplerState> sampler_for(NvnSamplerDesc *d) {
         }
     }
     sd.sAddressMode = modes[0]; sd.tAddressMode = modes[1]; sd.rAddressMode = modes[2];
+    if (modes[0] == MTLSamplerAddressModeClampToBorderColor || modes[1] == MTLSamplerAddressModeClampToBorderColor ||
+        modes[2] == MTLSamplerAddressModeClampToBorderColor) {
+        // The guest's border colour (Metal has only these three; others to the nearest - a compare sampler by its red,
+        // the depth compared). Left at Metal's transparent black, the sun's shadow lookups beyond a cascade's map
+        // compared against depth 0: in shadow - BOTW multiplies the next cascade's result into a partly lit one there,
+        // and the mid-distance grass showed flickering black specks.
+        const float *c = d->border;
+        if (c[0] == 0 && c[1] == 0 && c[2] == 0 && c[3] == 0) sd.borderColor = MTLSamplerBorderColorTransparentBlack;
+        else if (c[0] == 0 && c[1] == 0 && c[2] == 0 && c[3] == 1) sd.borderColor = MTLSamplerBorderColorOpaqueBlack;
+        else if (c[0] == 1 && c[1] == 1 && c[2] == 1 && c[3] == 1) sd.borderColor = MTLSamplerBorderColorOpaqueWhite;
+        else if (d->compare_mode) sd.borderColor = c[0] >= 0.5f ? MTLSamplerBorderColorOpaqueWhite : MTLSamplerBorderColorOpaqueBlack;
+        else sd.borderColor = (c[0] + c[1] + c[2]) >= 1.5f ? MTLSamplerBorderColorOpaqueWhite
+                              : c[3] >= 0.5f ? MTLSamplerBorderColorOpaqueBlack : MTLSamplerBorderColorTransparentBlack;
+        static int nlog;
+        if (d->compare_mode && nlog < 4 && getenv("LARECOMP_LOG_BORDER")) {
+            nlog++;
+            LOG("[sampler] compare border %g %g %g %g\n", c[0], c[1], c[2], c[3]);
+        }
+    }
     sd.lodMinClamp = d->lod_min;
     sd.lodMaxClamp = d->lod_max > 1000 ? FLT_MAX : d->lod_max;
     if (d->max_aniso > 1) sd.maxAnisotropy = (NSUInteger)fminf(d->max_aniso, 16);
