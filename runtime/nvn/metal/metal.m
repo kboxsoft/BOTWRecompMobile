@@ -32,9 +32,6 @@ static atomic_bool g_low_memory;
 static bool low_memory_watch(void *userdata, SDL_Event *e) {
     (void)userdata;
     if (e->type == SDL_EVENT_LOW_MEMORY) atomic_store(&g_low_memory, true);
-    extern void renderer_save_pipelines(void);
-    if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND || e->type == SDL_EVENT_TERMINATING || e->type == SDL_EVENT_QUIT)
-        renderer_save_pipelines();
     return true;
 }
 static id<MTLRenderPipelineState> present_pipe;
@@ -1771,11 +1768,9 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
         extern void widescreen_set_factor(float f);
         extern bool widescreen_allowed(void);
         // render scale + placement in the window: runtime/nvn/output_scale.c (Video tab "Internal resolution")
-        // Use g_gpu_union_ns (merged non-overlapping GPU busy intervals) rather than summed CB durations so
-        // overlapping sync-lag submissions are never double-counted.
-        extern uint64_t g_gpu_union_ns;
+        extern uint64_t g_gpu_total_ns;
         static uint64_t gpu_prev, work_prev_ns;
-        uint64_t gpu_now = __atomic_load_n(&g_gpu_union_ns, __ATOMIC_RELAXED);
+        uint64_t gpu_now = __atomic_load_n(&g_gpu_total_ns, __ATOMIC_RELAXED);
         double gpu_ms = gpu_prev ? (gpu_now - gpu_prev) / 1e6 : -1;
         gpu_prev = gpu_now;
         uint64_t now_ns = SDL_GetTicksNS();

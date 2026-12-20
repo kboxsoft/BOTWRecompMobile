@@ -41,16 +41,13 @@ static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wai
 static uint64_t stat_feedback_px;  // pixels copied for feedback snapshots (the average size says whether a pass break is 14 MB or 64 KB)
 static uint64_t stat_fb_detour;   // feedback depth reads served by the attachment-free detour pass (no blit)
 static double stat_gpu_s;
-uint64_t g_gpu_total_ns;  // GPU time of all completed command buffers (summed)
-uint64_t g_gpu_union_ns;  // Merged non-overlapping GPU busy time (accurate per-frame GPU load for dynamic resolution)
+uint64_t g_gpu_total_ns;  // GPU time of all completed command buffers (dynamic resolution: output_scale.c)
 // Union of completed renderer command buffers' [GPUStart, GPUEnd] intervals this stats window: the summed
 // durations above double-count buffers the queue ran overlapping (submitted ahead under sync lag), so at a
 // locked 60 fps the sum reads ~2x the frame time; the merged union is the GPU's actual busy time.
 #define GPU_IV_MAX 8192
 static double gpu_iv[GPU_IV_MAX][2];
 static int gpu_iv_n;
-static pthread_mutex_t gpu_iv_lock = PTHREAD_MUTEX_INITIALIZER;
-static double gpu_iv_watermark;
 static int gpu_iv_cmp(const void *a, const void *b) { double x = ((const double *)a)[0] - ((const double *)b)[0]; return x < 0 ? -1 : x > 0; }
 // Record one completed command buffer's GPU interval (renderer_submit's buffers, upload batches, and from metal.m
 // the present buffer: SMAA + MetalFX + present draw run there, and excluding them understated their cost).
@@ -59,12 +56,6 @@ void renderer_note_gpu_interval(double t0, double t1) {
     stat_gpu_s += t1 - t0;
     int iv = __atomic_fetch_add(&gpu_iv_n, 1, __ATOMIC_RELAXED);
     if (iv < GPU_IV_MAX) { gpu_iv[iv][0] = t0; gpu_iv[iv][1] = t1; }
-    pthread_mutex_lock(&gpu_iv_lock);
-    double add = 0;
-    if (t0 >= gpu_iv_watermark) { add = t1 - t0; gpu_iv_watermark = t1; }
-    else if (t1 > gpu_iv_watermark) { add = t1 - gpu_iv_watermark; gpu_iv_watermark = t1; }
-    pthread_mutex_unlock(&gpu_iv_lock);
-    if (add > 0) __atomic_add_fetch(&g_gpu_union_ns, (uint64_t)(add * 1e9), __ATOMIC_RELAXED);
 }
 static double gpu_union_s(void) {
     int n = gpu_iv_n;
@@ -154,10 +145,7 @@ static int stat_compiles;
 static inline double now_ms(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
 #define TIMED_COMPILE(expr) ({ double t0_ = now_ms(); __auto_type r_ = (expr); stat_compile_ms += now_ms() - t0_; stat_compiles++; r_; })
 
-static void bin_archive_maybe_flush(bool now);
-
 const char *renderer_stats(void) {
-    bin_archive_maybe_flush(false);
     static int dumps;
     if (dumps++ < 3) {
         LOG("[metal] command counts:");
@@ -2340,13 +2328,6 @@ static void shader_cache_note(const char *vs, const char *fs) {
     }
 }
 
-// Persistent binary pipeline archive (cache/pipelines.bin): stores linked render & compute PSOs on disk so
-// subsequent sessions hit compiled GPU machine code in microseconds instead of linking PSOs on first encounter
-// or re-compiling thousands of .metal sources at startup. LARECOMP_NO_PIPE_ARCHIVE=1 disables.
-static id<MTLBinaryArchive> g_bin_archive;
-static int g_bin_archive_dirty;
-static int g_bin_archive_saving;
-static dispatch_queue_t g_archive_q;
 static pthread_mutex_t g_translate_lock = PTHREAD_MUTEX_INITIALIZER;  // guards non-reentrant maxwell_translate
 static dispatch_queue_t g_shader_q;
 
@@ -2358,95 +2339,9 @@ static dispatch_queue_t shader_build_queue(void) {
     return g_shader_q;
 }
 
-static id<MTLBinaryArchive> bin_archive(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        if (getenv("LARECOMP_NO_PIPE_ARCHIVE")) return;
-        mkdir("cache", 0755);
-        g_archive_q = dispatch_queue_create("larecomp.archive", DISPATCH_QUEUE_SERIAL);
-        MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
-        if (access("cache/pipelines.bin", R_OK) == 0)
-            ad.url = [NSURL fileURLWithPath:@"cache/pipelines.bin"];
-        NSError *err = nil;
-        g_bin_archive = [dev newBinaryArchiveWithDescriptor:ad error:&err];
-        if (!g_bin_archive && ad.url) {
-            LOG("[pipeline] resetting stale cache/pipelines.bin (%s)\n", err.localizedDescription.UTF8String);
-            unlink("cache/pipelines.bin");
-            ad.url = nil;
-            g_bin_archive = [dev newBinaryArchiveWithDescriptor:ad error:&err];
-        }
-        if (g_bin_archive)
-            LOG("[pipeline] binary archive ready (%s)\n", ad.url ? "loaded cache/pipelines.bin" : "new cache/pipelines.bin");
-    });
-    return g_bin_archive;
-}
-
-static void bin_archive_add_render(MTLRenderPipelineDescriptor *pd) {
-    id<MTLBinaryArchive> ba = bin_archive();
-    if (!ba || !pd) return;
-    MTLRenderPipelineDescriptor *copy = [pd copy];
-    copy.binaryArchives = nil;
-    dispatch_async(g_archive_q, ^{
-        if ([ba addRenderPipelineFunctionsWithDescriptor:copy error:nil])
-            __atomic_fetch_add(&g_bin_archive_dirty, 1, __ATOMIC_RELAXED);
-    });
-}
-
-static void bin_archive_add_compute(MTLComputePipelineDescriptor *cd) {
-    id<MTLBinaryArchive> ba = bin_archive();
-    if (!ba || !cd) return;
-    MTLComputePipelineDescriptor *copy = [cd copy];
-    copy.binaryArchives = nil;
-    dispatch_async(g_archive_q, ^{
-        if ([ba addComputePipelineFunctionsWithDescriptor:copy error:nil])
-            __atomic_fetch_add(&g_bin_archive_dirty, 1, __ATOMIC_RELAXED);
-    });
-}
-
-// Each save rewrites the whole archive (10+ MB): while new areas add pipelines that was every stats line (2 s), so
-// outside a reset it waits 30 s since the last one - a session ending in between compiles those few again next time.
-static void bin_archive_maybe_flush(bool now) {
-    id<MTLBinaryArchive> ba = g_bin_archive;
-    if (!ba || !g_archive_q) return;
-    if (__atomic_load_n(&g_bin_archive_dirty, __ATOMIC_RELAXED) == 0) return;
-    static double last_ms;
-    double t = now_ms();
-    if (!now && last_ms > 0 && t - last_ms < 30000) return;
-    last_ms = t;
-    int expected = 0;
-    if (!__atomic_compare_exchange_n(&g_bin_archive_saving, &expected, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-    dispatch_async(g_archive_q, ^{
-        int dirty = __atomic_exchange_n(&g_bin_archive_dirty, 0, __ATOMIC_ACQ_REL);
-        if (dirty > 0) {
-            NSError *err = nil;
-            NSURL *tmp = [NSURL fileURLWithPath:@"cache/pipelines.bin.tmp"];
-            if ([ba serializeToURL:tmp error:&err]) {
-                rename("cache/pipelines.bin.tmp", "cache/pipelines.bin");
-            } else {
-                unlink("cache/pipelines.bin.tmp");
-            }
-        }
-        __atomic_store_n(&g_bin_archive_saving, 0, __ATOMIC_RELEASE);
-    });
-}
-
-// The app going to the background (iOS may end it there) or quitting: saved at once, and waited for.
-void renderer_save_pipelines(void) {
-    bin_archive_maybe_flush(true);
-    if (g_archive_q) dispatch_sync(g_archive_q, ^{});
-}
-
 void shader_cache_warm(void) {
     static int started;
     if (started++ || getenv("LARECOMP_NO_SHADER_WARM")) return;
-    (void)bin_archive();
-    // When cache/pipelines.bin is already populated, skip re-compiling thousands of .metal sources at boot
-    // so startup CPU & disk I/O stay free for gameplay (LARECOMP_FORCE_SHADER_WARM=1 forces full source warm-up).
-    struct stat st_bin;
-    if (!getenv("LARECOMP_FORCE_SHADER_WARM") && stat("cache/pipelines.bin", &st_bin) == 0 && st_bin.st_size > 16384) {
-        LOG("[shader] warm-up skipped: binary archive cache/pipelines.bin (%lld KB) active\n", (long long)(st_bin.st_size >> 10));
-        return;
-    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         DIR *d = opendir("cache/shaders");
         if (!d) return;
@@ -2462,7 +2357,7 @@ void shader_cache_warm(void) {
             NSString *src = [NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:nil];
             if (!src) continue;
             @autoreleasepool { (void)[dev newLibraryWithSource:src options:e->d_name[0] == 'v' ? vopts : nil error:nil]; }
-            if ((++n & 7) == 0) usleep(250);  // yield gently so active gameplay threads never starve
+            n++;
         }
         closedir(d);
         LOG("[shader] warm-up: %d cached shaders compiled in %.0f ms\n", n, now_ms() - t0);
@@ -3432,18 +3327,7 @@ static CsProg *compute_program(NvnProgram *p) {
     NSError *err = nil;
     id<MTLLibrary> lib = TIMED_COMPILE([dev newLibraryWithSource:@(cp->si->msl) options:nil error:&err]);
     id<MTLFunction> f = lib ? [lib newFunctionWithName:@"main0"] : nil;
-    if (f) {
-        MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
-        cd.computeFunction = f;
-        id<MTLBinaryArchive> ba = bin_archive();
-        if (ba) cd.binaryArchives = @[ba];
-        cp->pipe = TIMED_COMPILE([dev newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&err]);
-        if (!cp->pipe && ba) {
-            cd.binaryArchives = nil;
-            cp->pipe = TIMED_COMPILE([dev newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&err]);
-        }
-        if (cp->pipe) bin_archive_add_compute(cd);
-    }
+    cp->pipe = f ? TIMED_COMPILE([dev newComputePipelineStateWithFunction:f error:&err]) : nil;
     if (!cp->pipe) {
         LOG("[compute] compile failed: %s\n%s\n", err.localizedDescription.UTF8String, cp->si->msl);
         cp->failed = true;
@@ -4500,48 +4384,28 @@ static void draw(CmdRec *r, bool indexed) {
         }
     }
     if (!pobj) {
-        id<MTLBinaryArchive> ba = bin_archive();
-        if (ba) pd.binaryArchives = @[ba];
         if (sync_bake || sync_shaders()) {
             NSError *err;
             pobj = TIMED_COMPILE([dev newRenderPipelineStateWithDescriptor:pd error:&err]);
-            if (!pobj && ba) {
-                pd.binaryArchives = nil;
-                pobj = TIMED_COMPILE([dev newRenderPipelineStateWithDescriptor:pd error:&err]);
-            }
             if (!pobj) {
                 static int n;
                 if (n++ < 10) LOG("[metal] pipeline failed: %s\n", err.localizedDescription.UTF8String);
                 pobj = [NSNull null];
-            } else {
-                bin_archive_add_render(pd);
             }
             cache[pk] = pobj;
         } else {
-            // Fast probe: if cache/pipelines.bin already has this linked PSO, build it synchronously in microseconds
-            // with zero frame skip! Otherwise fall back to async compilation.
-            NSError *aerr = nil;
-            id<MTLRenderPipelineState> hit = ba ? [dev newRenderPipelineStateWithDescriptor:pd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&aerr] : nil;
-            if (hit) {
-                pobj = hit;
-                cache[pk] = pobj;
-            } else {
-                cache[pk] = pending;
-                NSString *k = [pk copy];
-                MTLRenderPipelineDescriptor *pd_copy = [pd copy];
-                pd_copy.binaryArchives = nil;
-                double t0 = now_ms();
-                [dev newRenderPipelineStateWithDescriptor:pd_copy completionHandler:^(id<MTLRenderPipelineState> ps, NSError *e) {
-                    if (!ps) { static int n; if (n++ < 10) LOG("[metal] pipeline failed: %s\n", e.localizedDescription.UTF8String); }
-                    else bin_archive_add_render(pd_copy);
-                    @synchronized(ready_pipes) { ready_pipes[k] = ps ? (id)ps : (id)[NSNull null]; }
-                    @synchronized(cache) { stat_compile_ms += now_ms() - t0; }
-                    __atomic_fetch_add(&stat_compiles, 1, __ATOMIC_RELAXED);
-                }];
-                stat_skipped++;
-                fb_detour_restore();
-                return;
-            }
+            cache[pk] = pending;
+            NSString *k = [pk copy];
+            double t0 = now_ms();
+            [dev newRenderPipelineStateWithDescriptor:pd completionHandler:^(id<MTLRenderPipelineState> ps, NSError *e) {
+                if (!ps) { static int n; if (n++ < 10) LOG("[metal] pipeline failed: %s\n", e.localizedDescription.UTF8String); }
+                @synchronized(ready_pipes) { ready_pipes[k] = ps ? (id)ps : (id)[NSNull null]; }
+                @synchronized(cache) { stat_compile_ms += now_ms() - t0; }
+                __atomic_fetch_add(&stat_compiles, 1, __ATOMIC_RELAXED);
+            }];
+            stat_skipped++;
+            fb_detour_restore();
+            return;
         }
     }
     if (pobj == [NSNull null]) { stat_skipped++; fb_detour_restore(); return; }
@@ -6092,7 +5956,6 @@ void renderer_purge_caches(void) {
 
 void renderer_reset(void) {
     if (g_shader_q) dispatch_barrier_sync(g_shader_q, ^{});
-    bin_archive_maybe_flush(true);
     renderer_flush();
     bc_slots_reset();
     pthread_mutex_lock(&gone_lock);
