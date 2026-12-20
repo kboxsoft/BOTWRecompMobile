@@ -1066,6 +1066,10 @@ Pedidos ainda não começados, o mais recente no fim.
       de texel e somam 1/1024 (`LARECOMP_NO_GATHER_SNAP=1` desliga). Testado no POCO: sem pontos, grama e sombras normais.
       Ferramentas: `LARECOMP_DUMP_FS=<hash>+<hash>`, `LARECOMP_SHADER_SUBST=<pasta>` (`<code>_fs.glsl`),
       `LARECOMP_DEBUG_PICK` / `build/pick.txt` (`x,y;x,y rt=<i>`).
+    - **No Metal** (2026-12-20): pontos pretos piscando na grama a meia distância, de outra causa - a sombra do mesmo
+      `8c42c9bc`: o sampler de comparação pede borda branca e o Metal ficava no preto transparente (fora do mapa da
+      cascata anterior, "na sombra"). Corrigido em `metal/renderer.m` `sampler_for`; detalhes e o caminho da
+      investigação em `docs/METAL-GRASS-SHADOW-SPECKS-2026-12-20.md`.
   - **A grama que só aparece de perto** (relato de 2026-10-28): a camada de 50 a 130 m depende da máscara de densidade
     (512x512 RGBA8 e 256x256 RG8) que a CPU lê de volta; o runtime só devolve alvos até 4 KB (ou lineares), então ela
     nunca volta. O MacNativeGames corrigiu o mesmo (f1043e5, e o PR #829 tira a espera). A fazer: devolver esses alvos,
