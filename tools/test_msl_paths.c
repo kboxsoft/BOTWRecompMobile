@@ -123,6 +123,8 @@ static void run(const char *dir, const char *name, Prog *p, int stage, ShaderKey
     } else if (!strcmp(name, "frag_gather")) {
         expect(name, s->msl, "snap_gather2");
         expect(name, s->msl, "+ 0.25f");
+        // (rounded on the allocation's texels, as glsl_gather: the guest grid of a scaled target took the 2x2 before)
+        expect(name, s->msl, "snap_gather2(float2 uv, T t) { float2 sz = float2(t.get_width(0), t.get_height(0)); return");
     }
     printf("%s: translated (%zu bytes MSL)\n", name, strlen(s->msl));
     maxwell_free(s);

@@ -1094,9 +1094,8 @@ static void emit_tld4(Ctx *c, uint64_t w) {
     }
     if (ncoord == 2) {  // (M1a-3.3) the Switch's 1/256 texel rounding + a quarter texel, as glsl_gather does
         char snapped[1600];
-        snprintf(snapped, sizeof snapped, "snap_gather2(float2(%s), t%d, rscale[%d].xy)", coords, slot, slot + 1);
+        snprintf(snapped, sizeof snapped, "snap_gather2(float2(%s), t%d)", coords, slot);
         snprintf(coords, sizeof coords, "%s", snapped);
-        c->uses_rscale = true;
     }
     int pr = b;
     char dref[64] = "", off[128] = "";
@@ -1157,9 +1156,7 @@ static void emit_tld4s(Ctx *c, uint64_t w) {
     }
     const char *cname = comp == 1 ? "component::y" : comp == 2 ? "component::z" : comp == 3 ? "component::w" : "component::x";
     char xy[1024];
-    snprintf(xy, sizeof xy, "snap_gather2(float2(as_type<float>(%s), as_type<float>(%s)), t%d, rscale[%d].xy)", X, Y,
-             slot, slot + 1);
-    c->uses_rscale = true;  // (M1a-3.3) the same 1/256 + 0.25 gather nudge as glsl_gather
+    snprintf(xy, sizeof xy, "snap_gather2(float2(as_type<float>(%s), as_type<float>(%s)), t%d)", X, Y, slot);  // (M1a-3.3)
     char call[1024];
     if (D)
         sprintf(call, "t%d.gather_compare(s%d, %s, %s%s%s)", slot, slot, xy, drv, O ? ", " : "", offv);
@@ -3464,7 +3461,10 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
     // BOTW's Switch-texel-unit rounding, the MSL side of glsl_sample's VS snap and glsl_gather's 1/256 + 0.25 nudge:
     // the texture is the allocation (possibly render-scaled), so the guest texel size is get_width(lv) / rscale.
     sp(&s, "template <typename T> static inline float2 snap_vs2(float2 uv, T t, uint lv, float2 rs) { float2 sz = float2(t.get_width(lv), t.get_height(lv)) / rs; return floor(uv * sz * 256.0f + 0.5f) / (sz * 256.0f); }\n");
-    sp(&s, "template <typename T> static inline float2 snap_gather2(float2 uv, T t, float2 rs) { float2 sz = float2(t.get_width(0), t.get_height(0)) / rs; return (floor(uv * sz * 256.0f + 0.5f) + 0.25f) / (sz * 256.0f); }\n");
+    // A gather's 2x2 is picked on the allocation's own texels, so it rounds there, as glsl_gather does (textureSize):
+    // on the guest grid of a scaled target a pixel's own texel centre landed a hair under, the 2x2 before it - the
+    // half-size AO's centre depth from another pixel, dark flickering dots by the grass at any scale but 100%.
+    sp(&s, "template <typename T> static inline float2 snap_gather2(float2 uv, T t) { float2 sz = float2(t.get_width(0), t.get_height(0)); return (floor(uv * sz * 256.0f + 0.5f) + 0.25f) / (sz * 256.0f); }\n");
     sp(&s, "static inline float2 hx(uint v, uint swz) { if (swz == 1u) return float2(as_type<float>(v)); float2 h = float2(as_type<half2>(v)); return swz == 2u ? h.xx : swz == 3u ? h.yy : h; }\n");
     // merges on half2 lanes rather than with integer masks: on an M1 (macOS 15.0.1) the Metal compiler miscompiled
     // (old & 0xFFFF0000u) | lo in Link's body shader - the merged low half read back as a constant 512.0 and Link

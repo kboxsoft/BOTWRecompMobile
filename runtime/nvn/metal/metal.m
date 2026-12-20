@@ -32,6 +32,9 @@ static atomic_bool g_low_memory;
 static bool low_memory_watch(void *userdata, SDL_Event *e) {
     (void)userdata;
     if (e->type == SDL_EVENT_LOW_MEMORY) atomic_store(&g_low_memory, true);
+    extern void renderer_save_pipelines(void);
+    if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND || e->type == SDL_EVENT_TERMINATING || e->type == SDL_EVENT_QUIT)
+        renderer_save_pipelines();
     return true;
 }
 static id<MTLRenderPipelineState> present_pipe;
@@ -231,6 +234,9 @@ typedef struct {
     int reg;             // slot in g_reg (live textures, for the "largest textures" dump) + 1
     int tp;              // runtime/nvn/texpatch.c: 0 not checked yet, -1 none, else known UI texture + 1
     uint32_t tp_gen;     // texpatch_generation() it was last uploaded with
+    // 3-tier LRU resolution pool for scalable RTs: Dynamic resolution stepping between adjacent scales
+    // swaps pre-allocated MTLTextures in O(1) instead of destroying/reallocating every target mid-play.
+    struct { __unsafe_unretained id<MTLTexture> tex; float sx, sy; } tier_pool[3];
 } TexBackend;
 
 // Live textures (diagnostics: the overworld slowdown at 32:9 - the same textures used 870 MB and 4x the GPU time
@@ -414,12 +420,78 @@ int g_tex_live;              // (stats: Metal textures alive and their size)
 uint64_t g_tex_live_bytes;
 void renderer_texture_gone(void *nvn_tex, void *mtl_tex);  // renderer.m
 
+static void release_one_mtl_tex(__unsafe_unretained id<MTLTexture> mt) {
+    if (!mt) return;
+    renderer_texture_gone(NULL, (__bridge void *)mt);
+    g_tex_live--;
+    g_tex_live_bytes -= mt.allocatedSize;
+    CFBridgingRelease((__bridge CFTypeRef)mt);
+}
+
+static void tier_pool_clear(TexBackend *b) {
+    for (int i = 0; i < 3; i++) {
+        if (b->tier_pool[i].tex) {
+            release_one_mtl_tex(b->tier_pool[i].tex);
+            b->tier_pool[i].tex = nil;
+            b->tier_pool[i].sx = b->tier_pool[i].sy = 0;
+        }
+    }
+}
+
+static void metal_purge_tier_pools(void) {
+    for (int i = 0; i < g_reg_n; i++) {
+        TexBackend *b = g_reg[i] ? (TexBackend *)g_reg[i]->backend : NULL;
+        if (b) tier_pool_clear(b);
+    }
+}
+
+static void switch_scalable_tier(NvnTexture *t, TexBackend *b, float want_sx, float want_sy) {
+    static int no_pool = -1;
+    if (no_pool < 0) no_pool = getenv("LARECOMP_NO_RT_POOL") != NULL;
+    if (no_pool) {
+        release_backend_texture(t, b);
+        create_backend_texture(t, b);
+        return;
+    }
+    int hit = -1;
+    for (int i = 0; i < 3; i++) {
+        if (b->tier_pool[i].tex && fabsf(b->tier_pool[i].sx - want_sx) < 1e-4f && fabsf(b->tier_pool[i].sy - want_sy) < 1e-4f) {
+            hit = i;
+            break;
+        }
+    }
+    __unsafe_unretained id<MTLTexture> old_tex = b->tex;
+    float old_sx = b->sx, old_sy = b->sy;
+    if (hit >= 0) {
+        __unsafe_unretained id<MTLTexture> found = b->tier_pool[hit].tex;
+        for (int i = hit; i > 0; i--) b->tier_pool[i] = b->tier_pool[i - 1];
+        b->tier_pool[0].tex = old_tex;
+        b->tier_pool[0].sx = old_sx;
+        b->tier_pool[0].sy = old_sy;
+        b->tex = found;
+        b->sx = want_sx;
+        b->sy = want_sy;
+        b->frame_cleared = 0;
+        b->touched_frame = 0;
+        return;
+    }
+    if (b->tier_pool[2].tex) release_one_mtl_tex(b->tier_pool[2].tex);
+    b->tier_pool[2] = b->tier_pool[1];
+    b->tier_pool[1] = b->tier_pool[0];
+    b->tier_pool[0].tex = old_tex;
+    b->tier_pool[0].sx = old_sx;
+    b->tier_pool[0].sy = old_sy;
+    b->tex = nil;
+    create_backend_texture(t, b);
+    b->frame_cleared = 0;
+    b->touched_frame = 0;
+}
+
 static TexBackend *tex_backend(NvnTexture *t) {
     if (t->backend) {
         TexBackend *b = (TexBackend *)t->backend;
-        if (b->scalable && (b->sx != g_rs[b->rs_group][0] || b->sy != g_rs[b->rs_group][1])) {  // scale changed: reallocate
-            release_backend_texture(t, b);
-            create_backend_texture(t, b);
+        if (b->scalable && (b->sx != g_rs[b->rs_group][0] || b->sy != g_rs[b->rs_group][1])) {
+            switch_scalable_tier(t, b, g_rs[b->rs_group][0], g_rs[b->rs_group][1]);
         }
         return b;
     }
@@ -510,10 +582,11 @@ static void create_backend_texture(NvnTexture *t, TexBackend *b) {
 }
 
 static void release_backend_texture(NvnTexture *t, TexBackend *b) {  // (also drops the renderer's views of it)
-    renderer_texture_gone(NULL, (__bridge void *)b->tex);
-    g_tex_live--;
-    g_tex_live_bytes -= b->tex.allocatedSize;
-    CFBridgingRelease((__bridge CFTypeRef)b->tex);
+    tier_pool_clear(b);
+    if (b->tex) {
+        release_one_mtl_tex(b->tex);
+        b->tex = nil;
+    }
     (void)t;
 }
 
@@ -572,6 +645,56 @@ static uint64_t fnv_sample(const uint8_t *p, uint64_t n) {
     return h ^ (h >> 29);
 }
 
+// Persistent 64 MB shared staging ring + batched upload command buffer:
+// deswizzles directly into GPU-visible shared ring memory (zero per-mip malloc / newBufferWithBytes:)
+// and batches all texture uploads of a submission into a single command buffer committed right before
+// renderer_submit()'s render command buffer (preserving Metal queue order without breaking render passes).
+#define UPLOAD_RING_SIZE (64u << 20)
+static id<MTLBuffer> g_up_ring;
+static uint8_t *g_up_ring_ptr;
+static uint64_t g_up_ring_off;
+static id<MTLCommandBuffer> g_up_cb;
+static id<MTLBlitCommandEncoder> g_up_blit;
+static uint8_t *g_up_scratch;
+static size_t g_up_scratch_cap;
+
+static uint8_t *up_scratch_get(size_t sz) {
+    if (sz > g_up_scratch_cap) {
+        size_t ncap = g_up_scratch_cap ? g_up_scratch_cap : (1u << 20);
+        while (ncap < sz) ncap <<= 1;
+        g_up_scratch = realloc(g_up_scratch, ncap);
+        g_up_scratch_cap = ncap;
+    }
+    return g_up_scratch;
+}
+
+static id<MTLBuffer> up_ring_alloc(uint64_t sz, uint64_t *out_off, uint8_t **out_ptr) {
+    uint64_t aligned = (g_up_ring_off + 255ull) & ~255ull;
+    if (!g_up_ring || aligned + sz > g_up_ring.length) {
+        uint64_t cap = sz > UPLOAD_RING_SIZE ? ((sz + 4095ull) & ~4095ull) : UPLOAD_RING_SIZE;
+        g_up_ring = [dev newBufferWithLength:(NSUInteger)cap options:MTLResourceStorageModeShared];
+        g_up_ring_ptr = (uint8_t *)g_up_ring.contents;
+        aligned = 0;
+    }
+    g_up_ring_off = aligned + sz;
+    *out_off = aligned;
+    *out_ptr = g_up_ring_ptr + aligned;
+    return g_up_ring;
+}
+
+void renderer_note_gpu_interval(double t0, double t1);
+
+id<MTLCommandBuffer> renderer_flush_uploads(void) {
+    if (g_up_blit) { [g_up_blit endEncoding]; g_up_blit = nil; }
+    id<MTLCommandBuffer> u = g_up_cb;
+    g_up_cb = nil;
+    if (u) {
+        [u addCompletedHandler:^(id<MTLCommandBuffer> done) { renderer_note_gpu_interval(done.GPUStartTime, done.GPUEndTime); }];
+        [u commit];
+    }
+    return u;
+}
+
 // Upload all levels/layers from block-linear guest memory.
 static void upload_texture(NvnTexture *t, TexBackend *b, id<MTLBlitCommandEncoder> blit) {
     if (!t->addr || t->target == 10) return;
@@ -610,19 +733,43 @@ static void upload_texture(NvnTexture *t, TexBackend *b, id<MTLBlitCommandEncode
     if (b->tp > 0) b->tp_gen = texpatch_generation();
     b->data_hash = h;
     b->uploaded = true;
-    // callers without an encoder get a private upload command buffer, created only when needed
+    // Callers without an encoder share one batched upload command buffer committed before renderer_submit()'s CB.
+    static int no_batch = -1;
+    if (no_batch < 0) no_batch = getenv("LARECOMP_NO_UPLOAD_BATCH") != NULL;
     id<MTLCommandBuffer> own_cb = nil;
-    if (!blit) { own_cb = [queue commandBuffer]; blit = [own_cb blitCommandEncoder]; }
+    if (!blit) {
+        if (no_batch) {
+            own_cb = [queue commandBuffer];
+            blit = [own_cb blitCommandEncoder];
+        } else {
+            if (!g_up_cb) g_up_cb = [queue commandBuffer];
+            if (!g_up_blit) g_up_blit = [g_up_cb blitCommandEncoder];
+            blit = g_up_blit;
+        }
+    }
     uint32_t layers = t->layout.layers ? t->layout.layers : 1;
     uint64_t layer_size = tegra_layer_size(&t->layout);
     bool linear = (t->flags & 0x10) != 0 || (t->flags & 0x40) != 0;
+    bool need_rgb = mf.expand_rgb && fi->bpb == 3;
+    bool need_16 = mf.expand16 != 0;
+    BcfTarget bt = !g_bc_native ? bcf_target(t->format) : BCF_NONE;
+    bool direct_to_ring = !need_rgb && !need_16 && bt == BCF_NONE;
     extern uint64_t nvn_linear_rt_pitch(uint64_t row_bytes);
     for (uint32_t layer = 0; layer < layers; layer++) {
         for (uint32_t lv = 0; lv < t->layout.levels; lv++) {
             LevelLayout l = tegra_level(&t->layout, lv);
             uint32_t row = l.wb * fi->bpb;
             uint64_t sz = (uint64_t)row * l.hb * l.d;
-            uint8_t *lin = malloc(sz);
+            uint64_t ring_off = 0;
+            uint8_t *ring_dst = NULL;
+            id<MTLBuffer> staging = nil;
+            uint8_t *lin = NULL;
+            if (direct_to_ring) {
+                staging = up_ring_alloc(sz ? sz : 16, &ring_off, &ring_dst);
+                lin = ring_dst;
+            } else {
+                lin = up_scratch_get((size_t)(sz ? sz : 16));
+            }
             const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
             if (linear) {
                 // 0x10: rows t->stride apart; 0x40 (BOTW's CPU-filled height tiles): packed at their width, as the
@@ -631,13 +778,15 @@ static void upload_texture(NvnTexture *t, TexBackend *b, id<MTLBlitCommandEncode
                 uint64_t src_pitch = (t->flags & 0x10) ? t->stride
                                    : (t->flags & 0x40) ? (uint64_t)l.wb * fi->bpb
                                    : nvn_linear_rt_pitch((uint64_t)l.wb * fi->bpb);
-                for (uint32_t y = 0; y < l.hb; y++) memcpy(lin + (uint64_t)y * row, src + (uint64_t)y * src_pitch, row);
+                if (src_pitch == row) memcpy(lin, src, sz);
+                else for (uint32_t y = 0; y < l.hb; y++) memcpy(lin + (uint64_t)y * row, src + (uint64_t)y * src_pitch, row);
             } else {
                 tegra_deswizzle(src, lin, l.wb, l.hb, l.d, fi->bpb, l.block_height_log2, l.block_depth_log2);
             }
             if (b->tp > 0 && layer == 0) texpatch_apply(b->tp - 1, lv, lin, l.w, l.h, row);
-            uint8_t *data = lin;
             uint32_t out_row = row;
+            uint64_t out_slice = (uint64_t)out_row * l.hb;
+            uint64_t out_sz = out_slice * l.d;
             static int bc5log;  // LARECOMP_LOG_BC5: endpoint bytes of BC5 (0x4B/0x4C) textures (unorm ~128 vs snorm ~0)
             if ((t->format == 0x4B || t->format == 0x4C) && lv == 0 && bc5log < 12 && getenv("LARECOMP_LOG_BC5")) {
                 bc5log++;
@@ -646,60 +795,51 @@ static void upload_texture(NvnTexture *t, TexBackend *b, id<MTLBlitCommandEncode
                 LOG("[bc5] fmt %#x %ux%u endpoint0 quartiles (0-63,64-127,128-191,192-255): %d %d %d %d\n", t->format, l.w, l.h,
                     hist[0], hist[1], hist[2], hist[3]);
             }
-            if (mf.expand_rgb && fi->bpb == 3) {  // RGB8 -> RGBA8
-                uint64_t n = (uint64_t)l.wb * l.hb * l.d;
-                data = malloc(n * 4);
-                for (uint64_t i = 0; i < n; i++) {
-                    data[i * 4] = lin[i * 3]; data[i * 4 + 1] = lin[i * 3 + 1]; data[i * 4 + 2] = lin[i * 3 + 2];
-                    data[i * 4 + 3] = 255;
-                }
-                out_row = l.wb * 4;
-                free(lin);
-                lin = data;
-            }
-            if (mf.expand16) {  // 16-bit packed texels -> RGBA8
-                uint64_t n = (uint64_t)l.wb * l.hb * l.d;
-                data = malloc(n * 4);
-                const uint16_t *s16 = (const uint16_t *)lin;
-                for (uint64_t i = 0; i < n; i++) metal_unpack16(mf.expand16, s16[i], data + i * 4);
-                out_row = l.wb * 4;
-                free(lin);
-                lin = data;
-            }
-            uint64_t out_slice = out_row * l.hb;  // (a depth slice; l.d of them)
-            uint64_t out_sz = out_slice * l.d;
-            static int bc_log;
-            if (!g_bc_native) {
-                BcfTarget bt = bcf_target(t->format);
-                if (bt != BCF_NONE) {  // decode / transcode the blocks (the guest bytes are BC)
+            if (!direct_to_ring) {
+                if (need_rgb) {  // RGB8 -> RGBA8 directly into upload ring
+                    uint64_t n = (uint64_t)l.wb * l.hb * l.d;
+                    out_row = l.wb * 4;
+                    out_slice = (uint64_t)out_row * l.hb;
+                    out_sz = out_slice * l.d;
+                    staging = up_ring_alloc(out_sz ? out_sz : 16, &ring_off, &ring_dst);
+                    for (uint64_t i = 0; i < n; i++) {
+                        ring_dst[i * 4] = lin[i * 3]; ring_dst[i * 4 + 1] = lin[i * 3 + 1];
+                        ring_dst[i * 4 + 2] = lin[i * 3 + 2]; ring_dst[i * 4 + 3] = 255;
+                    }
+                } else if (need_16) {  // 16-bit packed texels -> RGBA8 directly into upload ring
+                    uint64_t n = (uint64_t)l.wb * l.hb * l.d;
+                    out_row = l.wb * 4;
+                    out_slice = (uint64_t)out_row * l.hb;
+                    out_sz = out_slice * l.d;
+                    staging = up_ring_alloc(out_sz ? out_sz : 16, &ring_off, &ring_dst);
+                    const uint16_t *s16 = (const uint16_t *)lin;
+                    for (uint64_t i = 0; i < n; i++) metal_unpack16(mf.expand16, s16[i], ring_dst + i * 4);
+                } else if (bt != BCF_NONE) {  // BC fallback -> decode directly into upload ring
+                    static int bc_log;
                     uint32_t bpp = bcf_target_bpp(bt);
                     bool astc = bcf_target_is_astc(bt);
                     out_row = astc ? (uint64_t)l.wb * 16 : (uint64_t)l.wb * 4 * bpp;
-                    out_slice = astc ? out_row * l.hb : out_row * l.hb * 4;
+                    out_slice = astc ? (uint64_t)out_row * l.hb : (uint64_t)out_row * l.hb * 4;
                     out_sz = out_slice * l.d;
-                    data = malloc(out_sz);
+                    staging = up_ring_alloc(out_sz ? out_sz : 16, &ring_off, &ring_dst);
                     for (uint32_t z = 0; z < l.d; z++)
                         bcf_decode(t->format, bt, lin + (uint64_t)z * l.wb * l.hb * fi->bpb, l.wb, l.hb,
-                                   data + (uint64_t)z * out_slice);
+                                   ring_dst + (uint64_t)z * out_slice);
                     if (bc_log < 8 && getenv("LARECOMP_LOG_BC_FALLBACK")) {
                         bc_log++;
                         LOG("[metal] BC fallback: %ux%ux%u fmt %#x -> %s (%u bytes a row, level %u)\n", l.w, l.h, l.d,
                             t->format, astc ? (bt == BCF_ASTC_LA ? "ASTC 4x4 LA" : "ASTC 4x4") : "decoded texels",
                             (unsigned)out_row, lv);
                     }
-                    free(lin);
-                    lin = data;
                 }
             }
-            id<MTLBuffer> staging = [dev newBufferWithBytes:data length:out_sz options:MTLResourceStorageModeShared];
-            free(lin);
             // the copy stays inside the texture's level: one allocated at the internal resolution (16:9, render
             // target sized - the save slots' screenshots on the title screen) can still be filled from the CPU, and its
             // full-size data overran the scaled texture (a GPU fault on Windows: runtime/nvn/vulkan/textures.c)
             NSUInteger lw = MAX(b->tex.width >> lv, 1), lh = MAX(b->tex.height >> lv, 1), ld = MAX(b->tex.depth >> lv, 1);
             MTLSize size = MTLSizeMake(MIN((NSUInteger)l.w, lw), MIN((NSUInteger)l.h, lh), MIN((NSUInteger)l.d, ld));
             NSUInteger slice = layer;
-            [blit copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:out_row
+            [blit copyFromBuffer:staging sourceOffset:(NSUInteger)ring_off sourceBytesPerRow:out_row
                  sourceBytesPerImage:(NSUInteger)out_slice sourceSize:size toTexture:b->tex
                     destinationSlice:slice destinationLevel:lv destinationOrigin:MTLOriginMake(0, 0, 0)];
         }
@@ -794,6 +934,7 @@ void renderer_upload_rgba(NvnTexture *t, const void *rgba, uint32_t w, uint32_t 
 }
 
 // ================================================================== init / window
+static id<MTLSamplerState> present_sampler_nearest;
 static const char *present_src =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -803,7 +944,39 @@ static const char *present_src =
     "  V o; o.pos = float4(p * 2.0 - 1.0, 0, 1);\n"
     "  float2 uv = float2(p.x, pv[0].x > 0.5 ? p.y : 1.0 - p.y); o.uv = pv[1].xy + uv * pv[1].zw; return o; }\n"
     "fragment float4 fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
-    "  return float4(t.sample(s, in.uv).rgb, 1.0); }\n";
+    "  return float4(t.sample(s, in.uv).rgb, 1.0); }\n"
+    "fragment float4 present_fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]],\n"
+    "                           constant float4 *pf [[buffer(0)]]) {\n"
+    "  float3 rgb;\n"
+    "  if (pf[0].y > 0.5) {\n"
+    "    float2 size = pf[0].zw, inv = 1.0 / size;\n"
+    "    float2 p = in.uv * size - 0.5, c = floor(p), f = p - c;\n"
+    "    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n"
+    "    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
+    "    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n"
+    "    float2 w3 = f * f * (-0.5 + 0.5 * f);\n"
+    "    float2 w12 = w1 + w2;\n"
+    "    float2 a = (c - 0.5) * inv, m = (c + 0.5 + w2 / w12) * inv, b = (c + 2.5) * inv;\n"
+    "    auto rd = [&](float x, float y) { return t.sample(s, float2(x, y), level(0.0)).rgb; };\n"
+    "    float3 r = (rd(a.x, a.y) * w0.x + rd(m.x, a.y) * w12.x + rd(b.x, a.y) * w3.x) * w0.y\n"
+    "             + (rd(a.x, m.y) * w0.x + rd(m.x, m.y) * w12.x + rd(b.x, m.y) * w3.x) * w12.y\n"
+    "             + (rd(a.x, b.y) * w0.x + rd(m.x, b.y) * w12.x + rd(b.x, b.y) * w3.x) * w3.y;\n"
+    "    float2 hi = size - 1.0;\n"
+    "    float2 c0 = (clamp(c, float2(0.0), hi) + 0.5) * inv;\n"
+    "    float2 c1 = (clamp(c + 1.0, float2(0.0), hi) + 0.5) * inv;\n"
+    "    float3 t00 = rd(c0.x, c0.y), t10 = rd(c1.x, c0.y), t01 = rd(c0.x, c1.y), t11 = rd(c1.x, c1.y);\n"
+    "    rgb = clamp(r, min(min(t00, t10), min(t01, t11)), max(max(t00, t10), max(t01, t11)));\n"
+    "  } else {\n"
+    "    rgb = t.sample(s, in.uv).rgb;\n"
+    "  }\n"
+    "  if (pf[1].w > 0.5) {\n"
+    "    float l = dot(rgb, float3(0.2126, 0.7152, 0.0722));\n"
+    "    float3 x = mix(float3(l), rgb, pf[1].x);\n"
+    "    x = (x - 0.5) * pf[1].y + 0.5;\n"
+    "    rgb = pow(clamp(x, 0.0, 1.0), float3(pf[1].z));\n"
+    "  }\n"
+    "  return float4(rgb, 1.0);\n"
+    "}\n";
 
 void backend_init(void) {
     while (!atomic_load(&ui_ready)) usleep(1000);
@@ -817,12 +990,14 @@ void backend_init(void) {
     if (!lib) FATAL("present shader: %s\n", err.localizedDescription.UTF8String);
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [lib newFunctionWithName:@"vs"];
-    pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+    pd.fragmentFunction = [lib newFunctionWithName:@"present_fs"];
     pd.colorAttachments[0].pixelFormat = layer.pixelFormat;
     present_pipe = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
     sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
     present_sampler = [dev newSamplerStateWithDescriptor:sd];
+    sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest;
+    present_sampler_nearest = [dev newSamplerStateWithDescriptor:sd];
     // Wrap the guest heap: memory pools live there, and GPU addresses are guest addresses.
     g_guest_buffer_base = HEAP_BASE;
     if ((uint64_t)dev.maxBufferLength < HEAP_MAX)
@@ -854,6 +1029,7 @@ void backend_reset(void) {
     if (!queue) return;  // the game never initialised NVN
     extern void renderer_reset(void);
     extern void renderer_flush(void);
+    (void)renderer_flush_uploads();
     renderer_flush();  // (everything submitted has completed)
     int n = g_reg_n;
     while (g_reg_n > 0) backend_texture_destroyed(g_reg[g_reg_n - 1]);
@@ -958,13 +1134,9 @@ static id<MTLTexture> metalfx_upscale(id<MTLCommandBuffer> cb, id<MTLTexture> in
     return g_fx && g_fx_out ? g_fx_out : nil;
 }
 // SMAA 1x (Video tab "Anti-aliasing"; third_party/smaa, MIT; as runtime/nvn/vulkan/shaders.c / exec.c): luma edges ->
-// blending weights -> neighbourhood blending, at the game image's size, before the present / MetalFX. The reference
-// SMAA.hlsl has no Metal mode: it is built through its SMAA_CUSTOM_SL porting macros, with a few textual fixes for
-// MSL (out / inout parameters and array parameters as references, no swizzles bound to them, no discard in a
-// helper). The render-target size is a literal in the source (SMAA's preferred form): the library is compiled for
-// each new image size, on first use - a problem there is logged once and turns SMAA off. Metal's texture origin is
-// top-left, as SMAA expects.
-static NSString *smaa_msl(NSUInteger w, NSUInteger h) {
+// blending weights -> neighbourhood blending, at the game image's size, before the present / MetalFX.
+// RT metrics are passed via buffer(0) rather than baked as literals so Dynamic resolution never recompiles SMAA.
+static NSString *smaa_msl(void) {
     extern const char smaa_hlsl_src[];
     NSMutableString *s = [NSMutableString stringWithUTF8String:smaa_hlsl_src];
     struct { const char *from, *to; } fix[] = {
@@ -987,12 +1159,14 @@ static NSString *smaa_msl(NSUInteger w, NSUInteger h) {
     };
     for (size_t i = 0; i < sizeof fix / sizeof fix[0]; i++)
         [s replaceOccurrencesOfString:@(fix[i].from) withString:@(fix[i].to) options:0 range:NSMakeRange(0, s.length)];
-    NSString *head = [NSString stringWithFormat:
+    // Thread-scope metric propagation without changing SMAA function signatures:
+    // replace SMAA_RT_METRICS inside helpers with a parameter or wrap SMAA in a struct holding rt_metrics!
+    [s replaceOccurrencesOfString:@"SMAA_RT_METRICS" withString:@"smaa_rtm" options:0 range:NSMakeRange(0, s.length)];
+    NSString *head =
         @"#include <metal_stdlib>\n"
         "using namespace metal;\n"
         "#define SMAA_CUSTOM_SL\n"
         "#define SMAA_PRESET_HIGH\n"
-        "#define SMAA_RT_METRICS float4(%.9g, %.9g, %.1f, %.1f)\n"
         "constexpr sampler LinearSampler(filter::linear, address::clamp_to_edge);\n"
         "constexpr sampler PointSampler(filter::nearest, address::clamp_to_edge);\n"
         "#define SMAATexture2D(tex) texture2d<float> tex\n"
@@ -1006,42 +1180,59 @@ static NSString *smaa_msl(NSUInteger w, NSUInteger h) {
         "#define SMAA_FLATTEN\n"
         "#define SMAA_BRANCH\n"
         "#define lerp(a, b, t) mix(a, b, t)\n"
-        "#define mad(a, b, c) fma(a, b, c)\n",
-        1.0 / w, 1.0 / h, (double)w, (double)h];
+        "#define mad(a, b, c) fma(a, b, c)\n"
+        "struct SmaaCtx { float4 smaa_rtm;\n";
     NSString *tail =
-        @"struct V { float4 pos [[position]]; };\n"
+        @"};\n"
+        "struct V { float4 pos [[position]]; };\n"
         "vertex V smaa_vs(uint vid [[vertex_id]]) {\n"
         "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
         "  V o; o.pos = float4(p * 2.0 - 1.0, 0, 1); return o; }\n"
-        "fragment float4 smaa_edge(V in [[stage_in]], texture2d<float> t0 [[texture(0)]]) {\n"
-        "  float2 uv = in.pos.xy * SMAA_RT_METRICS.xy;\n"
+        "fragment float4 smaa_edge(V in [[stage_in]], texture2d<float> t0 [[texture(0)]], constant float4 &rtm [[buffer(0)]]) {\n"
+        "  SmaaCtx cx{rtm};\n"
+        "  float2 uv = in.pos.xy * rtm.xy;\n"
         "  float4 off[3];\n"
-        "  SMAAEdgeDetectionVS(uv, off);\n"
-        "  return float4(SMAALumaEdgeDetectionPS(uv, off, t0), 0.0, 0.0); }\n"
+        "  cx.SMAAEdgeDetectionVS(uv, off);\n"
+        "  return float4(cx.SMAALumaEdgeDetectionPS(uv, off, t0), 0.0, 0.0); }\n"
         "fragment float4 smaa_weight(V in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]],\n"
-        "                            texture2d<float> t2 [[texture(2)]]) {\n"
-        "  float2 uv = in.pos.xy * SMAA_RT_METRICS.xy, pix;\n"
+        "                            texture2d<float> t2 [[texture(2)]], constant float4 &rtm [[buffer(0)]]) {\n"
+        "  SmaaCtx cx{rtm};\n"
+        "  float2 uv = in.pos.xy * rtm.xy, pix;\n"
         "  float4 off[3];\n"
-        "  SMAABlendingWeightCalculationVS(uv, pix, off);\n"
-        "  return SMAABlendingWeightCalculationPS(uv, pix, off, t0, t1, t2, float4(0.0)); }\n"
-        "fragment float4 smaa_blend(V in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]]) {\n"
-        "  float2 uv = in.pos.xy * SMAA_RT_METRICS.xy;\n"
+        "  cx.SMAABlendingWeightCalculationVS(uv, pix, off);\n"
+        "  return cx.SMAABlendingWeightCalculationPS(uv, pix, off, t0, t1, t2, float4(0.0)); }\n"
+        "fragment float4 smaa_blend(V in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]],\n"
+        "                           constant float4 &rtm [[buffer(0)]]) {\n"
+        "  SmaaCtx cx{rtm};\n"
+        "  float2 uv = in.pos.xy * rtm.xy;\n"
         "  float4 off;\n"
-        "  SMAANeighborhoodBlendingVS(uv, off);\n"
-        "  return float4(SMAANeighborhoodBlendingPS(uv, off, t0, t1).rgb, 1.0); }\n";
+        "  cx.SMAANeighborhoodBlendingVS(uv, off);\n"
+        "  return float4(cx.SMAANeighborhoodBlendingPS(uv, off, t0, t1).rgb, 1.0); }\n";
     return [NSString stringWithFormat:@"%@%@%@", head, s, tail];
 }
 
-static id<MTLTexture> smaa_target(id<MTLTexture> old, NSUInteger w, NSUInteger h, MTLPixelFormat f) {
-    if (old && old.width == w && old.height == h && old.pixelFormat == f) return old;
+static id<MTLTexture> smaa_target_pool(int kind, NSUInteger w, NSUInteger h, MTLPixelFormat f) {
+    static id<MTLTexture> pool[3][3];  // [kind: edges/weights/out][tier 0..2]
+    for (int i = 0; i < 3; i++) {
+        id<MTLTexture> t = pool[kind][i];
+        if (t && t.width == w && t.height == h && t.pixelFormat == f) {
+            for (int k = i; k > 0; k--) pool[kind][k] = pool[kind][k - 1];
+            pool[kind][0] = t;
+            return t;
+        }
+    }
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     td.storageMode = MTLStorageModePrivate;
-    return [dev newTextureWithDescriptor:td];
+    id<MTLTexture> t = [dev newTextureWithDescriptor:td];
+    pool[kind][2] = pool[kind][1];
+    pool[kind][1] = pool[kind][0];
+    pool[kind][0] = t;
+    return t;
 }
 
 static void smaa_pass(id<MTLCommandBuffer> cb, id<MTLRenderPipelineState> p, id<MTLTexture> dst, bool clear,
-                      id<MTLTexture> t0, id<MTLTexture> t1, id<MTLTexture> t2) {
+                      id<MTLTexture> t0, id<MTLTexture> t1, id<MTLTexture> t2, const float rtm[4]) {
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = dst;
     rp.colorAttachments[0].loadAction = clear ? MTLLoadActionClear : MTLLoadActionDontCare;
@@ -1049,6 +1240,7 @@ static void smaa_pass(id<MTLCommandBuffer> cb, id<MTLRenderPipelineState> p, id<
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
     [e setRenderPipelineState:p];
+    [e setFragmentBytes:rtm length:16 atIndex:0];
     [e setFragmentTexture:t0 atIndex:0];
     if (t1) [e setFragmentTexture:t1 atIndex:1];
     if (t2) [e setFragmentTexture:t2 atIndex:2];
@@ -1058,10 +1250,10 @@ static void smaa_pass(id<MTLCommandBuffer> cb, id<MTLRenderPipelineState> p, id<
 
 static id<MTLTexture> smaa_encode(id<MTLCommandBuffer> cb, id<MTLTexture> in) {
     static bool failed;  // (shader / pipeline error: logged once, SMAA stays off)
-    static NSUInteger lw, lh;
     static MTLPixelFormat lf;
+    static id<MTLLibrary> smaa_lib;
     static id<MTLRenderPipelineState> pe, pw, pb;
-    static id<MTLTexture> area, search, edges, weights, out;
+    static id<MTLTexture> area, search;
     if (failed) return in;
     if (!area) {  // the lookup textures (runtime/nvn/smaa_data.c), uploaded once
         extern const unsigned char *smaa_area_tex(void);
@@ -1073,30 +1265,142 @@ static id<MTLTexture> smaa_encode(id<MTLCommandBuffer> cb, id<MTLTexture> in) {
         search = [dev newTextureWithDescriptor:sd];
         [search replaceRegion:MTLRegionMake2D(0, 0, 64, 16) mipmapLevel:0 withBytes:smaa_search_tex() bytesPerRow:64];
     }
-    if (!pe || lw != in.width || lh != in.height || lf != in.pixelFormat) {
+    if (!smaa_lib) {
         NSError *err = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:smaa_msl(in.width, in.height) options:nil error:&err];
-        if (!lib) { LOG("[smaa] shader: %s\n", err.localizedDescription.UTF8String); failed = true; return in; }
+        smaa_lib = [dev newLibraryWithSource:smaa_msl() options:nil error:&err];
+        if (!smaa_lib) { LOG("[smaa] shader: %s\n", err.localizedDescription.UTF8String); failed = true; return in; }
+    }
+    if (!pe || lf != in.pixelFormat) {
+        NSError *err = nil;
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-        pd.vertexFunction = [lib newFunctionWithName:@"smaa_vs"];
-        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-        pd.fragmentFunction = [lib newFunctionWithName:@"smaa_edge"];
-        pe = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
-        pd.fragmentFunction = [lib newFunctionWithName:@"smaa_weight"];
-        pw = pe ? [dev newRenderPipelineStateWithDescriptor:pd error:&err] : nil;
-        pd.fragmentFunction = [lib newFunctionWithName:@"smaa_blend"];
+        pd.vertexFunction = [smaa_lib newFunctionWithName:@"smaa_vs"];
+        if (!pe) {
+            pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            pd.fragmentFunction = [smaa_lib newFunctionWithName:@"smaa_edge"];
+            pe = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+            pd.fragmentFunction = [smaa_lib newFunctionWithName:@"smaa_weight"];
+            pw = pe ? [dev newRenderPipelineStateWithDescriptor:pd error:&err] : nil;
+        }
+        pd.fragmentFunction = [smaa_lib newFunctionWithName:@"smaa_blend"];
         pd.colorAttachments[0].pixelFormat = in.pixelFormat;
         pb = pw ? [dev newRenderPipelineStateWithDescriptor:pd error:&err] : nil;
         if (!pb) { LOG("[smaa] pipeline: %s\n", err.localizedDescription.UTF8String); failed = true; return in; }
-        lw = in.width; lh = in.height; lf = in.pixelFormat;
-        LOG("[smaa] %lux%lu\n", (unsigned long)in.width, (unsigned long)in.height);
+        lf = in.pixelFormat;
+        LOG("[smaa] ready (%lux%lu)\n", (unsigned long)in.width, (unsigned long)in.height);
     }
-    edges = smaa_target(edges, in.width, in.height, MTLPixelFormatRGBA8Unorm);
-    weights = smaa_target(weights, in.width, in.height, MTLPixelFormatRGBA8Unorm);
-    out = smaa_target(out, in.width, in.height, in.pixelFormat);
-    smaa_pass(cb, pe, edges, true, in, nil, nil);
-    smaa_pass(cb, pw, weights, true, edges, area, search);
-    smaa_pass(cb, pb, out, false, in, weights, nil);
+    id<MTLTexture> edges = smaa_target_pool(0, in.width, in.height, MTLPixelFormatRGBA8Unorm);
+    id<MTLTexture> weights = smaa_target_pool(1, in.width, in.height, MTLPixelFormatRGBA8Unorm);
+    id<MTLTexture> out = smaa_target_pool(2, in.width, in.height, in.pixelFormat);
+    float rtm[4] = {1.0f / (float)in.width, 1.0f / (float)in.height, (float)in.width, (float)in.height};
+    smaa_pass(cb, pe, edges, true, in, nil, nil, rtm);
+    smaa_pass(cb, pw, weights, true, edges, area, search, rtm);
+    smaa_pass(cb, pb, out, false, in, weights, nil, rtm);
+    return out;
+}
+
+// Single-pass FXAA 3.11 fast preset 12 (ported from runtime/nvn/vulkan/shaders.c fxaa.frag):
+// ~3x lighter than SMAA's 3 passes, resolution-independent via buffer(0), with a 3-slot target pool.
+static id<MTLTexture> fxaa_encode(id<MTLCommandBuffer> cb, id<MTLTexture> in) {
+    static bool failed;
+    if (failed || !in || !dev) return in;
+    static id<MTLLibrary> fxaa_lib;
+    static id<MTLRenderPipelineState> pipe;
+    static MTLPixelFormat pipe_fmt;
+    static id<MTLTexture> pool[3];
+    if (!fxaa_lib) {
+        NSString *src =
+            @"#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "constexpr sampler LinearSampler(filter::linear, address::clamp_to_edge);\n"
+            "struct V { float4 pos [[position]]; };\n"
+            "vertex V fxaa_vs(uint vid [[vertex_id]]) {\n"
+            "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
+            "  V o; o.pos = float4(p * 2.0 - 1.0, 0, 1); return o; }\n"
+            "static inline half lu(half3 c) { return dot(c, half3(0.299h, 0.587h, 0.114h)); }\n"
+            "static inline half3 at(texture2d<float> t0, float2 uv) { return half3(t0.sample(LinearSampler, uv, level(0.0)).rgb); }\n"
+            "static inline half la(texture2d<float> t0, float2 uv) { return lu(at(t0, uv)); }\n"
+            "constant float steps[5] = {1.0f, 1.5f, 2.0f, 4.0f, 12.0f};\n"
+            "fragment float4 fxaa_fs(V in [[stage_in]], texture2d<float> t0 [[texture(0)]], constant float4 &metrics [[buffer(0)]]) {\n"
+            "  float2 px = metrics.xy, uv = in.pos.xy * px;\n"
+            "  half3 cM = at(t0, uv);\n"
+            "  half lM = lu(cM), lN = la(t0, uv + float2(0.0f, -px.y)), lS = la(t0, uv + float2(0.0f, px.y));\n"
+            "  half lE = la(t0, uv + float2(px.x, 0.0f)), lW = la(t0, uv + float2(-px.x, 0.0f));\n"
+            "  half mx = max(lM, max(max(lN, lS), max(lE, lW))), mn = min(lM, min(min(lN, lS), min(lE, lW)));\n"
+            "  half range = mx - mn;\n"
+            "  if (range < max(0.0625h, mx * 0.125h)) return float4(float3(cM), 1.0f);\n"
+            "  half lNW = la(t0, uv - px), lSE = la(t0, uv + px);\n"
+            "  half lNE = la(t0, uv + float2(px.x, -px.y)), lSW = la(t0, uv + float2(-px.x, px.y));\n"
+            "  half sub = (2.0h * (lN + lS + lE + lW) + lNW + lNE + lSW + lSE) / 12.0h;\n"
+            "  half subBlend = smoothstep(0.0h, 1.0h, clamp(abs(sub - lM) / range, 0.0h, 1.0h));\n"
+            "  subBlend = subBlend * subBlend * 0.75h;\n"
+            "  half hor = 2.0h * abs(lN + lS - 2.0h * lM) + abs(lNE + lSE - 2.0h * lE) + abs(lNW + lSW - 2.0h * lW);\n"
+            "  half ver = 2.0h * abs(lE + lW - 2.0h * lM) + abs(lNE + lNW - 2.0h * lN) + abs(lSE + lSW - 2.0h * lS);\n"
+            "  bool isH = hor >= ver;\n"
+            "  half pL = isH ? lS : lE, nL = isH ? lN : lW;\n"
+            "  half pG = abs(pL - lM), nG = abs(nL - lM);\n"
+            "  float stepLen = isH ? px.y : px.x;\n"
+            "  half opp = pL, grad = pG;\n"
+            "  if (pG < nG) { stepLen = -stepLen; opp = nL; grad = nG; }\n"
+            "  float2 uvE = uv + (isH ? float2(0.0f, stepLen * 0.5f) : float2(stepLen * 0.5f, 0.0f));\n"
+            "  float2 es = isH ? float2(px.x, 0.0f) : float2(0.0f, px.y);\n"
+            "  half edgeL = (lM + opp) * 0.5h, thr = grad * 0.25h;\n"
+            "  float2 puv = uvE + es, nuv = uvE - es;\n"
+            "  half pD = la(t0, puv) - edgeL, nD = la(t0, nuv) - edgeL;\n"
+            "  bool pEnd = abs(pD) >= thr, nEnd = abs(nD) >= thr;\n"
+            "  for (int i = 1; i < 5 && !(pEnd && nEnd); i++) {\n"
+            "    if (!pEnd) { puv += es * steps[i]; pD = la(t0, puv) - edgeL; pEnd = abs(pD) >= thr; }\n"
+            "    if (!nEnd) { nuv -= es * steps[i]; nD = la(t0, nuv) - edgeL; nEnd = abs(nD) >= thr; }\n"
+            "  }\n"
+            "  float pDist = isH ? puv.x - uv.x : puv.y - uv.y, nDist = isH ? uv.x - nuv.x : uv.y - nuv.y;\n"
+            "  float shortest = min(pDist, nDist);\n"
+            "  bool sgn = pDist <= nDist ? pD >= 0.0h : nD >= 0.0h;\n"
+            "  float edgeBlend = sgn == (lM - edgeL >= 0.0h) ? 0.0f : (0.5f - shortest / (pDist + nDist));\n"
+            "  float f = max((float)subBlend, edgeBlend);\n"
+            "  return float4(float3(at(t0, uv + (isH ? float2(0.0f, stepLen * f) : float2(stepLen * f, 0.0f)))), 1.0f);\n"
+            "}\n";
+        NSError *err = nil;
+        fxaa_lib = [dev newLibraryWithSource:src options:nil error:&err];
+        if (!fxaa_lib) { LOG("[fxaa] shader: %s\n", err.localizedDescription.UTF8String); failed = true; return in; }
+    }
+    if (!pipe || pipe_fmt != in.pixelFormat) {
+        NSError *err = nil;
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [fxaa_lib newFunctionWithName:@"fxaa_vs"];
+        pd.fragmentFunction = [fxaa_lib newFunctionWithName:@"fxaa_fs"];
+        pd.colorAttachments[0].pixelFormat = in.pixelFormat;
+        pipe = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        if (!pipe) { LOG("[fxaa] pipeline: %s\n", err.localizedDescription.UTF8String); failed = true; return in; }
+        pipe_fmt = in.pixelFormat;
+        LOG("[fxaa] ready (%lux%lu)\n", (unsigned long)in.width, (unsigned long)in.height);
+    }
+    id<MTLTexture> out = nil;
+    for (int i = 0; i < 3; i++) {
+        if (pool[i] && pool[i].width == in.width && pool[i].height == in.height && pool[i].pixelFormat == in.pixelFormat) {
+            out = pool[i];
+            for (int k = i; k > 0; k--) pool[k] = pool[k - 1];
+            pool[0] = out;
+            break;
+        }
+    }
+    if (!out) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:in.pixelFormat width:in.width height:in.height mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        out = [dev newTextureWithDescriptor:td];
+        if (!out) return in;
+        pool[2] = pool[1]; pool[1] = pool[0]; pool[0] = out;
+    }
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = out;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+    [e setRenderPipelineState:pipe];
+    float m[4] = {1.0f / (float)in.width, 1.0f / (float)in.height, (float)in.width, (float)in.height};
+    [e setFragmentBytes:m length:16 atIndex:0];
+    [e setFragmentTexture:in atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
     return out;
 }
 
@@ -1191,15 +1495,21 @@ static id<MTLTexture> cas_encode(id<MTLCommandBuffer> cb, id<MTLTexture> in, int
     return out;
 }
 
-// Video-tab Anti-aliasing = SMAA (or LARECOMP_AA): on in the present path below and, at the scene's own
-// size before the scene MetalFX scaler (the scaler expects an anti-aliased input; SMAA at 1600x900 is
+// Video-tab Anti-aliasing = Off / SMAA / FXAA (or LARECOMP_AA=off|smaa|fxaa): run at the scene's own
+// size before the scene MetalFX scaler (the scaler expects an anti-aliased input; AA at 1600x900 is
 // far cheaper than at the output size, and the present's copy then skips its turn).
-static bool aa_smaa_wanted(void) {
+static int aa_mode_wanted(void) {
     static int aa_env = -2;
-    if (aa_env == -2) { const char *e = getenv("LARECOMP_AA"); aa_env = e ? (!strcmp(e, "off") || !strcmp(e, "0") ? 0 : 1) : -1; }
-    return aa_env >= 0 ? aa_env != 0 : g_settings.antialias == AA_SMAA;
+    if (aa_env == -2) {
+        const char *e = getenv("LARECOMP_AA");
+        if (!e) aa_env = -1;
+        else if (!strcmp(e, "off") || !strcmp(e, "0")) aa_env = AA_OFF;
+        else if (!strcmp(e, "fxaa") || !strcmp(e, "2")) aa_env = AA_FXAA;
+        else aa_env = AA_SMAA;
+    }
+    return aa_env >= 0 ? aa_env : g_settings.antialias;
 }
-static bool scene_smaa_on(void) {  // LARECOMP_SMAA_SCENE=0: legacy (SMAA only at present size)
+static bool scene_smaa_on(void) {  // LARECOMP_SMAA_SCENE=0: legacy (AA only at present size)
     static int on = -1;
     if (on < 0) on = !(getenv("LARECOMP_SMAA_SCENE") && !strcmp(getenv("LARECOMP_SMAA_SCENE"), "0"));
     return on;
@@ -1217,12 +1527,16 @@ static id<MTLTexture> metalfx_encode(id<MTLCommandBuffer> cb, id<MTLTexture> in)
 }
 
 // The scene -> final image composite's upscaler (renderer.m scene_upscale): 3D scene at the internal resolution -> the
-// size it takes in the final image, so the HUD/menus stay at the output resolution. Separate scaler/output texture
-// from the present's (both may be used in one frame).
-static id<MTLFXSpatialScaler> g_sfx;
-static id<MTLTexture> g_sfx_out;
-static NSUInteger g_sfx_iw, g_sfx_ih, g_sfx_ow, g_sfx_oh;
-static MTLPixelFormat g_sfx_fmt;
+// size it takes in the final image, so the HUD/menus stay at the output resolution. 4-slot LRU cache avoids recreating
+// MTLFXSpatialScaler and output textures when Dynamic resolution steps between adjacent tiers.
+typedef struct {
+    id<MTLFXSpatialScaler> fx;
+    id<MTLTexture> out;
+    NSUInteger iw, ih, ow, oh;
+    MTLPixelFormat fmt;
+} SceneFxSlot;
+static SceneFxSlot g_sfx_pool[4];
+
 id<MTLTexture> renderer_metalfx_scene(id<MTLCommandBuffer> cb, id<MTLTexture> in, NSUInteger ow, NSUInteger oh) {
     if (!in || g_settings.upscaler != UPSCALE_METALFX) return nil;
     static int supported = -1;
@@ -1235,40 +1549,55 @@ id<MTLTexture> renderer_metalfx_scene(id<MTLCommandBuffer> cb, id<MTLTexture> in
     if (ow <= in.width + 1 && oh <= in.height + 1) return nil;
     if (ow > 16384) ow = 16384;
     if (oh > 16384) oh = 16384;
-    if (!g_sfx || g_sfx_iw != in.width || g_sfx_ih != in.height || g_sfx_ow != ow || g_sfx_oh != oh || g_sfx_fmt != in.pixelFormat) {
+    SceneFxSlot cur = {nil, nil, 0, 0, 0, 0, MTLPixelFormatInvalid};
+    int hit = -1;
+    for (int i = 0; i < 4; i++) {
+        if (g_sfx_pool[i].fx && g_sfx_pool[i].iw == in.width && g_sfx_pool[i].ih == in.height &&
+            g_sfx_pool[i].ow == ow && g_sfx_pool[i].oh == oh && g_sfx_pool[i].fmt == in.pixelFormat) {
+            hit = i;
+            cur = g_sfx_pool[i];
+            break;
+        }
+    }
+    if (hit >= 0) {
+        for (int i = hit; i > 0; i--) g_sfx_pool[i] = g_sfx_pool[i - 1];
+        g_sfx_pool[0] = cur;
+    } else {
         MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
         d.inputWidth = in.width; d.inputHeight = in.height;
         d.outputWidth = ow; d.outputHeight = oh;
         d.colorTextureFormat = in.pixelFormat;
         d.outputTextureFormat = in.pixelFormat;
-        // (the scene is usually 10-bit or float: linear; an 8-bit unorm scene is gamma-encoded)
         bool srgbish = in.pixelFormat == MTLPixelFormatRGBA8Unorm || in.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB ||
                        in.pixelFormat == MTLPixelFormatBGRA8Unorm || in.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;
         d.colorProcessingMode = srgbish ? MTLFXSpatialScalerColorProcessingModePerceptual
                                        : MTLFXSpatialScalerColorProcessingModeLinear;
-        g_sfx = [d newSpatialScalerWithDevice:dev];
+        cur.fx = [d newSpatialScalerWithDevice:dev];
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:in.pixelFormat width:ow height:oh mipmapped:NO];
-        td.usage = g_sfx ? g_sfx.outputTextureUsage | MTLTextureUsageShaderRead : MTLTextureUsageShaderRead;
+        td.usage = cur.fx ? cur.fx.outputTextureUsage | MTLTextureUsageShaderRead : MTLTextureUsageShaderRead;
         td.storageMode = MTLStorageModePrivate;
-        g_sfx_out = [dev newTextureWithDescriptor:td];
-        g_sfx_iw = in.width; g_sfx_ih = in.height; g_sfx_ow = ow; g_sfx_oh = oh; g_sfx_fmt = in.pixelFormat;
-        if (!g_sfx || getenv("LARECOMP_LOG_METALFX") || getenv("LARECOMP_LOG_SCENE_OUT"))
+        cur.out = [dev newTextureWithDescriptor:td];
+        cur.iw = in.width; cur.ih = in.height; cur.ow = ow; cur.oh = oh; cur.fmt = in.pixelFormat;
+        for (int i = 3; i > 0; i--) g_sfx_pool[i] = g_sfx_pool[i - 1];
+        g_sfx_pool[0] = cur;
+        if (!cur.fx || getenv("LARECOMP_LOG_METALFX") || getenv("LARECOMP_LOG_SCENE_OUT"))
             LOG("[metalfx] scene %lux%lu -> %lux%lu (%s)\n", (unsigned long)in.width, (unsigned long)in.height,
-                (unsigned long)ow, (unsigned long)oh, g_sfx ? "ok" : "FAILED");
+                (unsigned long)ow, (unsigned long)oh, cur.fx ? "ok" : "FAILED");
     }
-    if (!g_sfx || !g_sfx_out) return nil;
-    // SMAA first, at the scene's internal size: the spatial scaler expects an anti-aliased input, and
-    // 1600x900 SMAA is much cheaper than the present path's output-size SMAA it replaces (present skips
-    // its turn when the scene was upscaled: renderer_scene_upscaled).
-    id<MTLTexture> smaa_in = in;
-    if (scene_smaa_on() && aa_smaa_wanted()) smaa_in = smaa_encode(cb, in);
-    g_sfx.colorTexture = smaa_in;
-    g_sfx.inputContentWidth = smaa_in.width;
-    g_sfx.inputContentHeight = smaa_in.height;
-    g_sfx.outputTexture = g_sfx_out;
-    [g_sfx encodeToCommandBuffer:cb];
-    id<MTLTexture> sharp = cas_encode(cb, g_sfx_out, 0);
-    return sharp ? sharp : g_sfx_out;
+    if (!cur.fx || !cur.out) return nil;
+    id<MTLTexture> aa_in = in;
+    if (scene_smaa_on()) {
+        int aam = aa_mode_wanted();
+        if (aam == AA_SMAA) aa_in = smaa_encode(cb, in);
+        else if (aam == AA_FXAA) aa_in = fxaa_encode(cb, in);
+    }
+    cur.fx.colorTexture = aa_in;
+    cur.fx.inputContentWidth = aa_in.width;
+    cur.fx.inputContentHeight = aa_in.height;
+    cur.fx.outputTexture = cur.out;
+    [cur.fx encodeToCommandBuffer:cb];
+    id<MTLTexture> sharp = cas_encode(cb, cur.out, 0);
+    return sharp ? sharp : cur.out;
 }
 
 
@@ -1412,7 +1741,7 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
             }
         }
     }
-    if (atomic_exchange(&g_low_memory, false)) renderer_purge_caches();
+    if (atomic_exchange(&g_low_memory, false)) { metal_purge_tier_pools(); renderer_purge_caches(); }
     (void)frame;
     g_last_presented = t;
     extern void renderer_submit(void);
@@ -1442,9 +1771,11 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
         extern void widescreen_set_factor(float f);
         extern bool widescreen_allowed(void);
         // render scale + placement in the window: runtime/nvn/output_scale.c (Video tab "Internal resolution")
-        extern uint64_t g_gpu_total_ns;
+        // Use g_gpu_union_ns (merged non-overlapping GPU busy intervals) rather than summed CB durations so
+        // overlapping sync-lag submissions are never double-counted.
+        extern uint64_t g_gpu_union_ns;
         static uint64_t gpu_prev, work_prev_ns;
-        uint64_t gpu_now = __atomic_load_n(&g_gpu_total_ns, __ATOMIC_RELAXED);
+        uint64_t gpu_now = __atomic_load_n(&g_gpu_union_ns, __ATOMIC_RELAXED);
         double gpu_ms = gpu_prev ? (gpu_now - gpu_prev) / 1e6 : -1;
         gpu_prev = gpu_now;
         uint64_t now_ns = SDL_GetTicksNS();
@@ -1474,14 +1805,27 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
         }
         renderer_set_scale((float)sx, (float)sy);
         renderer_set_scene_scale((float)os.scene_sx, (float)os.scene_sy);
+        {   // the earlier tiers switch_scalable_tier keeps while Dynamic resolution steps are let go once the scales hold
+            // 20 s: each is a full set of render targets (a phone's memory warning would purge them mid-play instead)
+            static double lsx, lsy, lssx, lssy, changed_at;
+            static bool pooled;
+            double t = now_ns / 1e9;
+            if (sx != lsx || sy != lsy || os.scene_sx != lssx || os.scene_sy != lssy) {
+                pooled = lsx > 0;
+                lsx = sx, lsy = sy, lssx = os.scene_sx, lssy = os.scene_sy, changed_at = t;
+            } else if (pooled && t - changed_at > 20.0) {
+                metal_purge_tier_pools();
+                pooled = false;
+            }
+        }
         if (b && b->tex) {
             id<MTLTexture> src = raw_view(b->tex);
-            // SMAA (Video tab "Anti-aliasing"): at the game image's size before MetalFX - unless the
-            // composite already anti-aliased the scene at its internal size and upscaled it for us
-            // (renderer_metalfx_scene), in which case this output-size pass would only cost time.
-            if (aa_smaa_wanted() && !(scene_smaa_on() && renderer_scene_upscaled())) {
+            // Anti-aliasing (SMAA / FXAA): at the game image's size before MetalFX - unless the composite
+            // already anti-aliased the scene at its internal size and upscaled it for us (renderer_metalfx_scene).
+            int aam = aa_mode_wanted();
+            if ((aam == AA_SMAA || aam == AA_FXAA) && !(scene_smaa_on() && renderer_scene_upscaled())) {
                 [enc endEncoding];
-                src = smaa_encode(cb, src);
+                src = (aam == AA_SMAA) ? smaa_encode(cb, src) : fxaa_encode(cb, src);
                 MTLRenderPassDescriptor *rp2 = [MTLRenderPassDescriptor renderPassDescriptor];
                 rp2.colorAttachments[0].texture = drawable.texture;
                 rp2.colorAttachments[0].loadAction = MTLLoadActionLoad;
@@ -1521,15 +1865,33 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
                 rp2.colorAttachments[0].storeAction = MTLStoreActionStore;
                 enc = [cb renderCommandEncoderWithDescriptor:rp2];
                 src = up;
+            } else if (g_settings.scale_filter == SCALE_FILTER_FSR1 &&
+                       (vw / crop[2] > src.width + 1 || vh / crop[3] > src.height + 1)) {
+                [enc endEncoding];
+                id<MTLTexture> sharp = cas_encode(cb, src, 1);
+                if (sharp) src = sharp;
+                MTLRenderPassDescriptor *rp2 = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp2.colorAttachments[0].texture = drawable.texture;
+                rp2.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                rp2.colorAttachments[0].storeAction = MTLStoreActionStore;
+                enc = [cb renderCommandEncoderWithDescriptor:rp2];
             }
             float flip = renderer_origin_lower_left() ? 1.0f : 0.0f;
+            bool is_upscaled = (vw / crop[2] > src.width + 1 || vh / crop[3] > src.height + 1);
+            bool bicubic = is_upscaled && (g_settings.scale_filter == SCALE_FILTER_BICUBIC || g_settings.scale_filter == SCALE_FILTER_FSR1);
+            bool nearest = is_upscaled && g_settings.scale_filter == SCALE_FILTER_NEAREST;
+            bool color_on = g_settings.color_saturation != 1.0f || g_settings.color_contrast != 1.0f || g_settings.color_brightness != 1.0f;
+            float inv_br = g_settings.color_brightness > 0.05f ? 1.0f / g_settings.color_brightness : 1.0f;
             [enc setViewport:(MTLViewport){vx, vy, vw, vh, 0, 1}];
             [enc setRenderPipelineState:present_pipe];
             float pv[8] = {flip, 0, 0, 0, crop[0], crop[1], crop[2], crop[3]};
+            float pf[8] = {0, bicubic ? 1.0f : 0.0f, (float)src.width, (float)src.height,
+                           g_settings.color_saturation, g_settings.color_contrast, inv_br, color_on ? 1.0f : 0.0f};
             memcpy(g_shot_crop, crop, sizeof crop);
             [enc setVertexBytes:pv length:sizeof pv atIndex:0];
+            [enc setFragmentBytes:pf length:sizeof pf atIndex:0];
             [enc setFragmentTexture:src atIndex:0];
-            [enc setFragmentSamplerState:present_sampler atIndex:0];
+            [enc setFragmentSamplerState:nearest ? present_sampler_nearest : present_sampler atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
         [enc endEncoding];
