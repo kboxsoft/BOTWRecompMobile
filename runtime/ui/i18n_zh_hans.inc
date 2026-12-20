@@ -1399,3 +1399,5 @@
  "放大到屏幕"},
 {"How Output resolution's image is scaled up to the screen. GPU: in the game's last pass, at the screen's resolution. Display: the screen's own hardware scales it, so the last pass and the menus are drawn with fewer pixels and the GPU has a little more room (about 3% on a Mali-G68 at 540p). The menus and touch controls look a little softer. Only applies when Output resolution has fewer lines than the screen.",
  "输出分辨率的画面如何放大到屏幕。GPU：在游戏的最后一个渲染步骤中，以屏幕分辨率放大。显示：由屏幕自身的硬件放大，因此最后一步和菜单用更少的像素绘制，GPU 会多一点余量（Mali-G68 在 540p 时约 3%）。菜单和触屏按键会稍微模糊一些。仅在输出分辨率的行数少于屏幕时生效。"},
+{"Detailed: the frame rate and frame time over a chart of the last 600 frames' times (a stutter is a spike), and Link's position. Compact: one line - the frame rate, the frame time and Link's position. Frame rate only: just the number. Link's position shows on game version 1.9.0.",
+ "详细：帧率和帧时间，下方是最近 600 帧的帧时间曲线（卡顿会显示为尖峰），以及 Link 的坐标。紧凑：一行显示帧率、帧时间和 Link 的坐标。仅FPS：只显示数字。Link 的坐标仅在游戏版本 1.9.0 上显示。"},

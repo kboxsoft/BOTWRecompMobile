@@ -91,10 +91,12 @@ Settings g_settings = {
                     // 2560x1440 on the POCO F7 Ultra: 22 fps)
 #elif defined(__APPLE__)
     .show_fps = false,
+    .overlay_style = 2,  // (Show FPS: the number alone, as before its other styles here)
     .res_mode = 1,  // (1x: Switch 900p internal 3D scene upscaled via MetalFX to full Retina display, HUD at Retina)
     .antialias = AA_OFF,
 #else
     .show_fps = false,
+    .overlay_style = 2,
 #endif
 #ifdef __ANDROID__
     .upscaler = UPSCALE_SGSR1,  // (one pass: ~1 ms on the Adreno 830 to 2560x1440, FSR 1's two ~2.7 ms; 40 fps against 38)
@@ -308,9 +310,9 @@ void settings_reset_defaults(void) {
     g_settings.lsfg = d->lsfg;
     g_settings.lsfg_mult = d->lsfg_mult;
     g_settings.lsfg_flow = d->lsfg_flow;
+    g_settings.overlay_style = d->overlay_style;
 #ifdef __ANDROID__
     g_settings.touch_controls = d->touch_controls;
-    g_settings.overlay_style = d->overlay_style;
     g_settings.overlay_scale = d->overlay_scale;
     g_settings.overlay_opacity = d->overlay_opacity;
     g_settings.overlay_bg = d->overlay_bg;
@@ -380,8 +382,8 @@ void settings_load(void) {
         else if (!strcmp(key, "frame_generation")) g_settings.lsfg = atoi(val) != 0;
         else if (!strcmp(key, "frame_generation_mult")) g_settings.lsfg_mult = atoi(val);
         else if (!strcmp(key, "frame_generation_flow")) g_settings.lsfg_flow = atoi(val);
-#ifdef __ANDROID__
         else if (!strcmp(key, "overlay")) g_settings.overlay_style = !strcmp(val, "compact") ? 1 : !strcmp(val, "fps") ? 2 : 0;
+#ifdef __ANDROID__
         else if (!strcmp(key, "overlay_bg")) g_settings.overlay_bg = atoi(val);
         else if (!strcmp(key, "overlay_fps_color")) g_settings.overlay_fps_color = atoi(val) != 0;
         else if (!strcmp(key, "overlay_pos")) sscanf(val, "%f,%f", &g_settings.overlay_pos[0], &g_settings.overlay_pos[1]);
@@ -562,8 +564,8 @@ static void settings_save_locked(void) {
     fprintf(f, "stick_deadzone = %.2f\n", g_settings.stick_deadzone);
     fprintf(f, "stick_anti_deadzone = %.2f\n", g_settings.stick_anti_deadzone);
     fprintf(f, "vibration = %d\nvibration_phone = %d\n", g_settings.vibration, g_settings.vibration_phone ? 1 : 0);
-#ifdef __ANDROID__
     fprintf(f, "overlay = %s\n", g_settings.overlay_style == 1 ? "compact" : g_settings.overlay_style == 2 ? "fps" : "full");
+#ifdef __ANDROID__
     fprintf(f, "overlay_bg = %d\noverlay_fps_color = %d\n", g_settings.overlay_bg, g_settings.overlay_fps_color ? 1 : 0);
     fprintf(f, "overlay_pos = %.4f,%.4f\n", g_settings.overlay_pos[0], g_settings.overlay_pos[1]);
     fprintf(f, "overlay_scale = %d\noverlay_opacity = %d\noverlay_items = %d\n", g_settings.overlay_scale,

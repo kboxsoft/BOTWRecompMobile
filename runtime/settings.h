@@ -77,9 +77,10 @@ typedef struct {
                                 // ignore small stick movements; 0: off
     int vibration;         // a controller's rumble from the game's vibration (hle/input.c), % (0: off; 100 by default)
     bool vibration_phone;  // the phone's own motor where no controller has one (hle/input.c; off by default)
+    int overlay_style;    // Show FPS's overlay (ui/perf_overlay.mm; elsewhere ui/menu.mm): 0 full, 1 compact (one line),
+                          // 2 the frame rate alone
 #if PLAT_TOUCH
     bool touch_controls;  // on-screen controls while no controller is connected (ui/touch_controls.mm)
-    int overlay_style;    // Show FPS's overlay (ui/perf_overlay.mm): 0 full, 1 compact (one line), 2 the frame rate alone
     int overlay_scale, overlay_opacity;  // its size and opacity, % (40..150, 20..100)
     int overlay_bg;       // its background's opacity, % (0..100: 0 the text alone, outlined), under overlay_opacity
     bool overlay_fps_color;  // the frame rate green / yellow / red against the frame rate aimed at (hle/framepace.c)

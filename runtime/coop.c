@@ -135,6 +135,9 @@ static uint64_t player_pos(float p[3]) {
     return pinfo;
 }
 
+// Link's position for the performance overlay (ui/menu.mm): false before the world is up, or on another version
+bool coop_player_position(float p[3]) { return code_matches() && player_pos(p) != 0; }
+
 static float player_yaw(uint64_t pinfo) {  // degrees, write_mtx's convention
     uint64_t pa = LD64(pinfo + PINFO_PLAYER);
     if (!in_window(pa)) return 0;

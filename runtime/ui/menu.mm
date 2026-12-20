@@ -21,6 +21,7 @@
 #include "coop_menu.h"
 extern "C" bool coop_draw_pending(void);  // (ui/coop_draw.mm: co-op names over heads, map arrows)
 extern "C" void coop_draw_overlay(void);
+extern "C" bool coop_player_position(float p[3]);  // (coop.c: Link's position, 1.9.0)
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -694,6 +695,16 @@ static void tab_display(void) {
     if (g_settings.show_fps) opt_indent(-1);
 #else
     opt_toggle("Show FPS", &g_settings.show_fps, false, "Shows the frame rate in the top right corner.");
+    if (g_settings.show_fps) {
+        static const char *styles[] = {"Detailed", "Compact", "Frame rate only"};
+        if (g_settings.overlay_style < 0 || g_settings.overlay_style > 2) g_settings.overlay_style = 2;
+        opt_indent(1);
+        opt_choice("Overlay style", &g_settings.overlay_style, styles, 3, 2,
+                   "Detailed: the frame rate and frame time over a chart of the last 600 frames' times (a stutter is a "
+                   "spike), and Link's position. Compact: one line - the frame rate, the frame time and Link's position. "
+                   "Frame rate only: just the number. Link's position shows on game version 1.9.0.");
+        opt_indent(-1);
+    }
 #endif
 #ifdef __ANDROID__
     opt_toggle("Touch controls", &g_settings.touch_controls, false,
@@ -765,6 +776,8 @@ static void tab_display(void) {
                        "and may run shorter or out of step with their sound (at 60 fps the new game's opening gave Link "
                        "control 2 s early). Videos and menus stay at 30. Applies at once.");
     }
+#endif
+    // (both backends act on these: vulkan/exec.c and metal/renderer.m)
     opt_toggle("Shadows", &g_settings.shadows, true,
                "The game's shadows: of the sun, of Link and of everything around. Off: none are drawn - the picture is "
                "flatter and evenly lit, for a little less GPU work each frame; only worth it on a phone at its limit. "
@@ -792,6 +805,7 @@ static void tab_display(void) {
         }
         opt_indent(-1);
     }
+#ifdef __ANDROID__
     {   // Frame generation (vulkan/lsfg/lsfg_present.c): Lossless Scaling's LSFG with the player's own Lossless.dll
         const char *why = "";
         int st = vk_fg_status(&why);
@@ -1832,11 +1846,38 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     }
 #else
     if (g_settings.show_fps) {
+        // Overlay style: frame rate only (2, the default here); compact (1): one line with the frame time and Link's
+        // position; detailed (0): those, and a chart of the last 600 frames' times - a stutter is a spike
+        enum { NFT = 600 };
+        static float ft[NFT];
+        static int ft_next;
+        ft[ft_next] = io.DeltaTime * 1000.0f;
+        ft_next = (ft_next + 1) % NFT;
+        int style = g_settings.overlay_style;
+        float pos[3];
+        bool has_pos = style != 2 && coop_player_position(pos);
         ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 16 * scale, 16 * scale), 0, ImVec2(1, 0));
         ImGui::SetNextWindowBgAlpha(0.5f);
         ImGui::Begin("##fps", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                                         ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
-        ImGui::Text("%.0f fps", io.Framerate);
+        if (style == 2) {
+            ImGui::Text("%.0f fps", io.Framerate);
+        } else {
+            ImGui::Text("%.0f fps  %.1f ms", io.Framerate, io.Framerate > 0 ? 1000.0f / io.Framerate : 0.0f);
+            if (style == 1 && has_pos) {
+                ImGui::SameLine();
+                ImGui::Text("  X %.1f  Y %.1f  Z %.1f", pos[0], pos[1], pos[2]);
+            }
+            if (style == 0) {
+                float mx = 0;
+                for (int i = 0; i < NFT; i++) mx = fmaxf(mx, ft[i]);
+                char cap[32];
+                snprintf(cap, sizeof cap, "max %.0f ms", mx);
+                // (at least 33.3 ms tall: a steady 60 fps sits at half height)
+                ImGui::PlotLines("##ft", ft, NFT, ft_next, cap, 0.0f, fmaxf(33.3f, mx), ImVec2(300 * scale, 60 * scale));
+                if (has_pos) ImGui::Text("X %.1f  Y %.1f  Z %.1f", pos[0], pos[1], pos[2]);
+            }
+        }
         ImGui::End();
     }
 #endif
