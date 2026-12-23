@@ -18,6 +18,7 @@
 #include "bindless.h"
 #define BCF_IMPLEMENTATION
 #include "bc_fallback.h"
+#include "msl_fb_fetch.h"
 #include "vulkan/effects.h"
 #include "../settings.h"
 
@@ -40,6 +41,7 @@ static uint64_t stat_wait_by[3], stat_wait_n[3];
 static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wait_ns, stat_flushes, stat_feedback_copies;
 static uint64_t stat_feedback_px;  // pixels copied for feedback snapshots (the average size says whether a pass break is 14 MB or 64 KB)
 static uint64_t stat_fb_detour;   // feedback depth reads served by the attachment-free detour pass (no blit)
+static uint64_t stat_fb_fetch;    // feedback color reads served in-tile via Metal [[color(K)]] (no blit, no pass break)
 static double stat_gpu_s;
 uint64_t g_gpu_total_ns;  // GPU time of all completed command buffers (dynamic resolution: output_scale.c)
 // Union of completed renderer command buffers' [GPUStart, GPUEnd] intervals this stats window: the summed
@@ -161,11 +163,12 @@ const char *renderer_stats(void) {
     uint64_t foot = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmi, &vn) == KERN_SUCCESS ? vmi.phys_footprint : 0;
     double gpu_union = gpu_union_s() * 1000.0;
     gpu_iv_n = 0;
-    snprintf(stats_text, sizeof stats_text, "%llu draws, %llu skipped, %llu passes, %llu dispatches, %llu flushes, gpu %.0fms gpuU %.0fms, wait %.0fms, compile %d/%.0fms, fbcopy %llu (%.2f MP avg) fbdet %llu | tex %d (%.0f MB) views %d snaps %lu mem %.0f MB | waits fence %.0fms/%llu flush %.0fms/%llu all %.0fms/%llu", stat_draws, stat_skipped,
+    snprintf(stats_text, sizeof stats_text, "%llu draws, %llu skipped, %llu passes, %llu dispatches, %llu flushes, gpu %.0fms gpuU %.0fms, wait %.0fms, compile %d/%.0fms, fbcopy %llu (%.2f MP avg) fbdet %llu fbfetch %llu | tex %d (%.0f MB) views %d snaps %lu mem %.0f MB | waits fence %.0fms/%llu flush %.0fms/%llu all %.0fms/%llu", stat_draws, stat_skipped,
              stat_passes, stat_dispatches, stat_flushes, stat_gpu_s * 1000.0, gpu_union, (double)stat_wait_ns / 1e6 * 125.0 / 3.0, stat_compiles, stat_compile_ms, stat_feedback_copies,
-             stat_feedback_copies ? (double)stat_feedback_px / (double)stat_feedback_copies / 1e6 : 0.0, stat_fb_detour, g_tex_live, g_tex_live_bytes / 1048576.0, g_views_live, (unsigned long)(g_snap_copies ? g_snap_copies.count : 0), foot / 1048576.0, stat_wait_by[0] / 24e3, (unsigned long long)stat_wait_n[0], stat_wait_by[1] / 24e3, (unsigned long long)stat_wait_n[1], stat_wait_by[2] / 24e3, (unsigned long long)stat_wait_n[2]);
+             stat_feedback_copies ? (double)stat_feedback_px / (double)stat_feedback_copies / 1e6 : 0.0, stat_fb_detour, stat_fb_fetch, g_tex_live, g_tex_live_bytes / 1048576.0, g_views_live, (unsigned long)(g_snap_copies ? g_snap_copies.count : 0), foot / 1048576.0, stat_wait_by[0] / 24e3, (unsigned long long)stat_wait_n[0], stat_wait_by[1] / 24e3, (unsigned long long)stat_wait_n[1], stat_wait_by[2] / 24e3, (unsigned long long)stat_wait_n[2]);
     stat_compiles = 0;
     stat_fb_detour = 0;
+    stat_fb_fetch = 0;
     stat_feedback_copies = 0;
     stat_feedback_px = 0;
     stat_compile_ms = 0;
@@ -2204,6 +2207,8 @@ static int cbuf_base = 3, tex_base = 8;
     bool failed;
     bool ready;  // functions compiled (async compile: draws are skipped until then; accessed via __atomic_*)
     uint8_t fs_gather;   // up_fix: 1=none; 2+slot = first FS .gather texture (Vulkan parity)
+    uint8_t fetch_n, fetch_slot[4], fetch_att[4];  // Metal Framebuffer Fetch variant ([[color(K)]])
+    uint64_t fetch_mask;  // bitmask of fragment texture slots replaced by [[color(K)]]
 }
 @end
 @implementation Prog
@@ -2689,6 +2694,106 @@ static Prog *get_program(NvnProgram *p, ShaderKey *vkey, ShaderKey *fkey, bool f
     return pr;
 }
 
+static bool fb_fetch_enabled(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_FB_FETCH");
+        bool env_ok = !(e && !strcmp(e, "0"));
+        // Metal Framebuffer Fetch ([[color(K)]] fragment input) is supported on all Apple Silicon GPUs (Apple4+).
+        on = env_ok && [dev supportsFamily:MTLGPUFamilyApple4] ? 1 : 0;
+    }
+    return on != 0;
+}
+
+#define FETCH_TAB 1024
+static struct { uint64_t key; void *prog; } fetch_tab[FETCH_TAB];
+static NSMutableArray<Prog *> *g_fetch_progs;
+
+// Return (or asynchronously compile) a Framebuffer Fetch variant of `base` that reads fragment texture
+// slots `slot[0..n)` directly from tile-memory color attachments `att[0..n)` via `[[color(K)]]`.
+// While compiling in background, callers keep `base` and fall back to normal fbcopy (zero skipped draws).
+static Prog *get_program_fetch(Prog *base, const uint8_t slot[4], const uint8_t att[4], int n) {
+    if (!base || !base->fi || !base->fi->msl || n <= 0 || n > 4) return nil;
+    uint64_t h = 0xcbf29ce484222325ull;
+    uintptr_t bp = (uintptr_t)(__bridge void *)base;
+    for (int k = 0; k < 8; k++) { h ^= (bp >> (k * 8)) & 0xFF; h *= 0x100000001B3ull; }
+    for (int i = 0; i < n; i++) {
+        h ^= (uint64_t)slot[i] | ((uint64_t)att[i] << 8) | ((uint64_t)(i + 1) << 16);
+        h *= 0x100000001B3ull;
+    }
+    if (!h) h = 1;
+    uint32_t idx = (uint32_t)(h ^ (h >> 27)) & (FETCH_TAB - 1);
+    while (fetch_tab[idx].key && fetch_tab[idx].key != h) idx = (idx + 1) & (FETCH_TAB - 1);
+    if (fetch_tab[idx].key) {
+        Prog *hit = (__bridge Prog *)fetch_tab[idx].prog;
+        if (hit->fetch_n != (uint8_t)n || memcmp(hit->fetch_slot, slot, (size_t)n) ||
+            memcmp(hit->fetch_att, att, (size_t)n))
+            return nil;
+        return __atomic_load_n(&hit->failed, __ATOMIC_ACQUIRE) ? nil : hit;
+    }
+    if (!g_fetch_progs) g_fetch_progs = [NSMutableArray new];
+    Prog *v = [Prog new];
+    v->vs = base->vs;
+    v->vi = base->vi;
+    v->fi = base->fi;
+    v->fs_gather = base->fs_gather;
+    v->fetch_n = (uint8_t)n;
+    memcpy(v->fetch_slot, slot, (size_t)n);
+    memcpy(v->fetch_att, att, (size_t)n);
+    uint64_t mask = 0;
+    for (int i = 0; i < n; i++) if (slot[i] < 64) mask |= 1ull << slot[i];
+    v->fetch_mask = mask;
+    [g_fetch_progs addObject:v];
+    fetch_tab[idx].key = h;
+    fetch_tab[idx].prog = (__bridge void *)v;
+
+    char why[192] = "";
+    char *rewritten = msl_fb_fetch(base->fi->msl, slot, att, n, why, sizeof why);
+    if (!rewritten) {
+        __atomic_store_n(&v->failed, true, __ATOMIC_RELEASE);
+        static uint64_t refused[16];
+        static int nrefused;
+        bool seen = false;
+        for (int q = 0; q < nrefused; q++) seen |= refused[q] == g_cur_fs_hash;
+        if (!seen && nrefused < 16) {
+            refused[nrefused++] = g_cur_fs_hash;
+            LOG("[fb-fetch] fs %016llx refused: %s\n", (unsigned long long)g_cur_fs_hash, why);
+        }
+        return nil;
+    }
+    shader_cache_note_stage('f', rewritten);
+    char pairs[64] = "";
+    for (int i = 0, l = 0; i < n && l < (int)sizeof pairs; i++)
+        l += snprintf(pairs + l, sizeof pairs - (size_t)l, "%s%u->c%u", i ? ", " : "", slot[i], att[i]);
+    LOG("[fb-fetch] fs %016llx: compiling variant (%d slot->color: %s)\n",
+        (unsigned long long)g_cur_fs_hash, n, pairs);
+
+    NSString *msl_str = [NSString stringWithUTF8String:rewritten];
+    free(rewritten);
+    void (^compile_fetch)(void) = ^{
+        NSError *err = nil;
+        double t0 = now_ms();
+        NSString *salt = getenv("LARECOMP_SHADER_SALT") ? [NSString stringWithFormat:@"\n// %s\n", getenv("LARECOMP_SHADER_SALT")] : @"";
+        id<MTLLibrary> fl = [dev newLibraryWithSource:[msl_str stringByAppendingString:salt] options:nil error:&err];
+        if (!fl) {
+            LOG("[fb-fetch] FS compile failed: %s\n", err.localizedDescription.UTF8String);
+            __atomic_store_n(&v->failed, true, __ATOMIC_RELEASE);
+            return;
+        }
+        v->fs = [fl newFunctionWithName:@"main0"];
+        __atomic_fetch_add(&stat_compiles, 1, __ATOMIC_RELAXED);
+        double dt = now_ms() - t0;
+        @synchronized(cache) { stat_compile_ms += dt; }
+        __atomic_store_n(&v->ready, true, __ATOMIC_RELEASE);
+    };
+    if (sync_shaders()) {
+        compile_fetch();
+        return __atomic_load_n(&v->failed, __ATOMIC_ACQUIRE) ? nil : v;
+    }
+    dispatch_async(shader_build_queue(), ^{ @autoreleasepool { compile_fetch(); } });
+    return v;
+}
+
 static id<MTLSamplerState> sampler_for(NvnSamplerDesc *d) {
     if (d->backend) return (__bridge id<MTLSamplerState>)d->backend;
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
@@ -2976,7 +3081,8 @@ static void fb_detour_restore(void) {
     fb_detour_active = false;
 }
 
-static void resolve_feedback(Prog *pr, bool soft_depth) {
+static void resolve_feedback(Prog **ppr, bool soft_depth) {
+    Prog *pr = *ppr;
     if (fb_detour_active) {  // (leaked past a draw exit: restore rather than lose the guest's RT set)
         static int warned;
         if (warned++ < 4) LOG("[feedback] detour state leaked past draw end, restoring\n");
@@ -2987,8 +3093,67 @@ static void resolve_feedback(Prog *pr, bool soft_depth) {
     if (off < 0) off = getenv("LARECOMP_NO_FEEDBACK") != NULL;
     if (off) return;
     ShaderInfo *infos[2] = {pr->vi, pr->fi};
+    // Metal Framebuffer Fetch: rewrite fragment color-attachment feedback reads into [[color(K)]]
+    // so decal/blend draws stay in Apple Silicon TBDR tile memory with zero fbcopy and zero pass breaks.
+    uint64_t fa_mask = 0;
+    if (fb_fetch_enabled() && !pr->fetch_n) {
+        uint8_t fa_slot[4], fa_att[4];
+        int fa_n = 0;
+        bool fa_ok = true;
+        for (int sg = 0; sg < 2 && fa_ok; sg++)
+            for (int i = 0; i < infos[sg]->ntex && fa_ok; i++) {
+                uint64_t h = shader_texture_handle(sg, &infos[sg]->tex[i]);
+                uint32_t tic = h & 0xFFFFF;
+                if (!h || !st.tpool || tic >= (uint32_t)st.tpool->count) continue;
+                NvnTexEntry *e = &((NvnTexEntry *)st.tpool->entries)[tic];
+                NvnTexture *t = e->tex;
+                if (!is_attachment(t)) continue;
+                uint32_t abit = attachment_bit(t);
+                if (abit && !attachment_written_now(t, pr) && !(g_pass_written & abit)) continue;
+                if (!sample_overlaps_attachment(sg, &infos[sg]->tex[i], t)) continue;
+                if (sg != 1 || t == st.rt.depth) { fa_ok = false; break; }
+                int k = -1;
+                for (int c = 0; c < st.rt.ncolor && c < 8; c++) if (st.rt.color[c] == t) { k = c; break; }
+                if (k < 0) { fa_ok = false; break; }
+                const ShaderTexture *tx = &infos[sg]->tex[i];
+                uint32_t att_fmt = (st.rt.has_cview[k] && (st.rt.cview[k].setmask & 4)) ? st.rt.cview[k].format : t->format;
+                uint32_t samp_fmt = (e->has_view && (e->view.setmask & 4)) ? e->view.format : t->format;
+                const char *why = fa_n >= 4 ? "more than 4" :
+                                  i >= 64 ? "slot >= 64" :
+                                  (tx->type != TEXTYPE_2D || tx->shadow || tx->is_array || tx->is_image) ? "not plain 2D" :
+                                  t->samples > 1 ? "MSAA" :
+                                  rt_kind(att_fmt) != 0 ? "integer RT" :
+                                  samp_fmt != att_fmt ? "view format mismatch" : NULL;
+                if (why) {
+                    fa_ok = false;
+                    static uint64_t told[16];
+                    static int ntold;
+                    bool seen = false;
+                    for (int q = 0; q < ntold; q++) seen |= told[q] == g_cur_fs_hash;
+                    if (!seen && ntold < 16) {
+                        told[ntold++] = g_cur_fs_hash;
+                        LOG("[fb-fetch] fs %016llx ineligible (slot %d -> c%d: %s)\n",
+                            (unsigned long long)g_cur_fs_hash, i, k, why);
+                    }
+                    break;
+                }
+                fa_slot[fa_n] = (uint8_t)i;
+                fa_att[fa_n] = (uint8_t)k;
+                fa_n++;
+            }
+        if (fa_ok && fa_n > 0) {
+            Prog *v = get_program_fetch(pr, fa_slot, fa_att, fa_n);
+            if (v && __atomic_load_n(&v->ready, __ATOMIC_ACQUIRE)) {
+                fa_mask = v->fetch_mask;
+                *ppr = v;
+                pr = v;
+                stat_fb_fetch++;
+            }
+        }
+    }
     for (int sg = 0; sg < 2; sg++)
         for (int i = 0; i < infos[sg]->ntex; i++) {
+            if (sg == 1 && i < 64 && (fa_mask & (1ull << i))) continue;  // served in-tile via [[color(K)]]
             NvnTexture *t = shader_texture_object(sg, &infos[sg]->tex[i]);
             if (!is_attachment(t)) continue;
             uint32_t abit = attachment_bit(t);
@@ -3111,7 +3276,7 @@ static void resolve_feedback(Prog *pr, bool soft_depth) {
         }
 }
 
-static void bind_textures(int stage, ShaderInfo *si) {
+static void bind_textures(int stage, ShaderInfo *si, uint64_t fetch_mask) {
     if (stage == 1) scene_up_bound_mask = 0;
     id<MTLSamplerState> smap_states[MSL_MAX_SAMPLERS];
     uint32_t smap[64] = {0};
@@ -3119,6 +3284,14 @@ static void bind_textures(int stage, ShaderInfo *si) {
     bool smap_more = false;
     for (int i = 0; i < si->ntex; i++) {
         ShaderTexture *st_ = &si->tex[i];
+        if (stage == 1 && i < 64 && (fetch_mask & (1ull << i))) {
+            tex_sc[stage][i][0] = tex_sc[stage][i][1] = 1;
+            tex_wh[stage][i][0] = tex_wh[stage][i][1] = 0;
+            tex_bias[stage][i] = 0;
+            enc_set_tex(enc, stage, dummy_texture(st_->type), i);
+            if (si->ntex <= MSL_MAX_SAMPLERS) enc_set_smp(enc, stage, default_sampler(), i);
+            continue;
+        }
         uint64_t h = shader_texture_handle(stage, st_);
         id<MTLTexture> tex = nil;
         id<MTLSamplerState> smp = nil;
@@ -4332,7 +4505,7 @@ static void draw(CmdRec *r, bool indexed) {
     if (g_debug_frame || addr_hit || (log_rt_w && st.rt.ncolor && st.rt.color[0] && (int)st.rt.color[0]->width == log_rt_w &&
                           (int)st.rt.color[0]->height == log_rt_h))
         debug_draw(pr, r, indexed);
-    resolve_feedback(pr, fkey.soft_depth_cmp != 0);
+    resolve_feedback(&pr, fkey.soft_depth_cmp != 0);
     scene_upscale_draw(pr, r);
     // this draw's writes make snapshots of its attachments stale (only slots the FS actually writes)
     uint32_t draw_w = 0;
@@ -4862,8 +5035,8 @@ static void draw(CmdRec *r, bool indexed) {
     float zn = st.depth_range[0][0], zf = st.depth_range[0][1];
 
     // resources — textures first so up_fix can read gather slot scales, then patched cbufs
-    bind_textures(0, pr->vi);
-    bind_textures(1, pr->fi);
+    bind_textures(0, pr->vi, 0);
+    bind_textures(1, pr->fi, pr->fetch_mask);
     // After textures bound: log RS_OUT / scene composite samples (half-res fog → present?).
     if (st.rt.ncolor && st.rt.color[0] && pr->fi && renderer_present_count() >= 850) {
         NvnTexture *rt0 = st.rt.color[0];
@@ -5833,9 +6006,15 @@ static void exec_list(uint64_t handle, int depth) {
             // nvnCommandBufferBeginRecording places a dummy CMD_BARRIER with r->x[0] == 0 as the list-start
             // sentinel (cmdbuf.c:208); do not break the active pass or flush feedback snapshots on it.
             if (!r->x[0]) break;
-            // Metal tracks pass hazards itself; a real barrier ends the pass so the next one reloads its targets.
             snapshots_flush_fb_dirty("barrier");
-            end_pass();
+            // Match Vulkan exec.c:11861: ordinary feedback reads end the pass in resolve_feedback(),
+            // while Metal Framebuffer Fetch ([[color(K)]]) stays coherent per-pixel in tile memory
+            // without breaking the pass. Set LARECOMP_BARRIER_END_PASS=1 to force pass breaks.
+            {
+                static int bar_end = -1;
+                if (bar_end < 0) bar_end = getenv("LARECOMP_BARRIER_END_PASS") != NULL;
+                if (bar_end) end_pass();
+            }
             break;
         case CMD_SET_LINE_WIDTH:
         case CMD_SET_POINT_SIZE: {
