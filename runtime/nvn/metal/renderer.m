@@ -2917,11 +2917,13 @@ static uint32_t attachment_bit(NvnTexture *t) {
     for (int i = 0; i < st.rt.ncolor && i < 8; i++) if (t == st.rt.color[i]) return 1u << i;
     return 0;
 }
-static bool attachment_written_now(NvnTexture *t) {
+static bool attachment_written_now(NvnTexture *t, Prog *pr) {
     if (!t) return false;
     if (t == st.rt.depth) return st.ds[0] && st.ds[1];  // depth test + depth write
     for (int i = 0; i < st.rt.ncolor && i < 8; i++)
-        if (t == st.rt.color[i]) return ((st.channel_mask >> (i * 4)) & 0xF) != 0;
+        if (t == st.rt.color[i])
+            return ((st.channel_mask >> (i * 4)) & 0xF) != 0 &&
+                   (!pr || !pr->fi || ((pr->fi->out_mask >> (i * 4)) & 0xF) != 0);
     return false;
 }
 
@@ -2990,7 +2992,7 @@ static void resolve_feedback(Prog *pr, bool soft_depth) {
             NvnTexture *t = shader_texture_object(sg, &infos[sg]->tex[i]);
             if (!is_attachment(t)) continue;
             uint32_t abit = attachment_bit(t);
-            if (abit && !attachment_written_now(t) && !(g_pass_written & abit)) continue;  // read in place
+            if (abit && !attachment_written_now(t, pr) && !(g_pass_written & abit)) continue;  // read in place
             if (!sample_overlaps_attachment(sg, &infos[sg]->tex[i], t)) continue;  // other mips/layers: read in place
             bool have = false;
             for (int k = 0; k < nfeedback; k++) have |= feedback_tex[k] == t;
@@ -5737,7 +5739,7 @@ static int peek_wider_rt(uint64_t p, NvnTexture *depth, int ncolor, NvnTexture *
         if (!r || r->op == CMD_END) break;
         if (r->op == CMD_JUMP) { p = r->x[0]; continue; }
         if (r->op == CMD_CALL) break;
-        if (r->op == CMD_BARRIER || r->op == CMD_CLEAR_DEPTH_STENCIL || r->op == CMD_DISPATCH) break;
+        if ((r->op == CMD_BARRIER && r->x[0]) || r->op == CMD_CLEAR_DEPTH_STENCIL || r->op == CMD_DISPATCH) break;
         if (r->op == CMD_COPY_BUFFER_TO_TEXTURE || r->op == CMD_COPY_TEXTURE_TO_TEXTURE ||
             r->op == CMD_COPY_TEXTURE_TO_BUFFER || r->op == CMD_COPY_BUFFER_TO_BUFFER) break;
         if (r->op == CMD_SET_RENDER_TARGETS) {
@@ -5828,7 +5830,10 @@ static void exec_list(uint64_t handle, int depth) {
             st.depth_clamp = r->x[0] != 0;
             break;
         case CMD_BARRIER:
-            // Metal tracks pass hazards itself; a barrier ends the pass so the next one reloads its targets.
+            // nvnCommandBufferBeginRecording places a dummy CMD_BARRIER with r->x[0] == 0 as the list-start
+            // sentinel (cmdbuf.c:208); do not break the active pass or flush feedback snapshots on it.
+            if (!r->x[0]) break;
+            // Metal tracks pass hazards itself; a real barrier ends the pass so the next one reloads its targets.
             snapshots_flush_fb_dirty("barrier");
             end_pass();
             break;
@@ -5869,8 +5874,6 @@ static void exec_list(uint64_t handle, int depth) {
                 renderer_promote_rt_scale(guest_cols[i]);
             }
             renderer_promote_rt_scale(ndepth);
-            // Keep or split the encoder cleanly; flush any deferred feedback dirty flags on RT transitions.
-            snapshots_flush_fb_dirty("rt-change");
             // Live encoder same depth 0x34: keep tile if guest colors are a (possibly reordered) subset.
             if (enc && !st.rt_dirty && ndepth && ndepth == st.rt.depth && ndepth->format == 0x34 && ncolor <= st.rt.ncolor) {
                 uint8_t remap[8];
@@ -5907,7 +5910,9 @@ static void exec_list(uint64_t handle, int depth) {
                     break;
                 }
             }
-            // Cross-bank / non-subset: must Store/Load. Peek may still expand guest set to a wider Equal layout.
+            // Cross-bank / non-subset: must Store/Load; flush deferred feedback dirty flags on real RT transitions.
+            snapshots_flush_fb_dirty("rt-change");
+            // Peek may still expand guest set to a wider Equal layout.
             static int log_enc_sp = -1;
             if (log_enc_sp < 0) log_enc_sp = getenv("LARECOMP_LOG_ENC") != NULL;
             static int nsplit;
