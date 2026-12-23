@@ -794,7 +794,12 @@ static inline void flush_pending_clears(void) {
     if (g_pend_col_clear || g_pend_depth_clear || g_pend_stencil_clear) begin_pass();
 }
 
+static bool g_barrier_in_pass;     // CMD_BARRIER deferred after an in-tile fb-fetch draw
+static bool g_last_draw_fb_fetch;  // true only when the immediately preceding draw in this pass used fb-fetch
+
 static void end_pass(void) {
+    g_barrier_in_pass = false;
+    g_last_draw_fb_fetch = false;
     flush_pending_clears();
     // Decompress the depth that belonged to the encoder being closed — not st.rt.depth (often already retargeted).
     NvnTexture *dtex = (g_enc_depth_wrote && g_enc_depth_fmt == 0x34) ? g_enc_depth : NULL;
@@ -1785,6 +1790,8 @@ static void begin_pass(void) {
     g_pend_depth_clear = false;
     g_pend_stencil_clear = false;
     g_pass_written = 0;
+    g_barrier_in_pass = false;
+    g_last_draw_fb_fetch = false;
     st.rt_dirty = false;
     memset(g_enc_col_active, 0, sizeof g_enc_col_active);
     for (int i = 0; i < 8; i++) g_enc_col_alias[i] = (uint8_t)i;
@@ -2099,6 +2106,7 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
     if (depth && st.rt.depth && st.rt.depth->format == 0x34) g_scene_depth_stored = false;
     if (depth && st.rt.depth) g_depth_write_seq++;
     begin_pass();
+    g_last_draw_fb_fetch = false;
     if (index >= 0 && index < 8 && !g_enc_col_active[index]) index = g_enc_col_alias[index];
     if (g_debug_frame) {
         int pw, ph;
@@ -3096,7 +3104,7 @@ static void resolve_feedback(Prog **ppr, bool soft_depth) {
     // Metal Framebuffer Fetch: rewrite fragment color-attachment feedback reads into [[color(K)]]
     // so decal/blend draws stay in Apple Silicon TBDR tile memory with zero fbcopy and zero pass breaks.
     uint64_t fa_mask = 0;
-    if (fb_fetch_enabled() && !pr->fetch_n) {
+    if (fb_fetch_enabled() && !pr->fetch_n && st.rt.ncolor >= 2 && st.rt.ncolor <= 6 && !(st.ds[0] && st.ds[1])) {
         uint8_t fa_slot[4], fa_att[4];
         int fa_n = 0;
         bool fa_ok = true;
@@ -3118,12 +3126,20 @@ static void resolve_feedback(Prog **ppr, bool soft_depth) {
                 const ShaderTexture *tx = &infos[sg]->tex[i];
                 uint32_t att_fmt = (st.rt.has_cview[k] && (st.rt.cview[k].setmask & 4)) ? st.rt.cview[k].format : t->format;
                 uint32_t samp_fmt = (e->has_view && (e->view.setmask & 4)) ? e->view.format : t->format;
+                const uint8_t *sw = (e->has_view && (e->view.setmask & 8)) ? e->view.swizzle : t->swizzle;
+                bool sw_id = (!sw[0] && !sw[1] && !sw[2] && !sw[3]) ||
+                             (sw[0] == 2 && sw[1] == 3 && sw[2] == 4 && sw[3] == 5);
+                bool att_blend = false;
+                for (int gi = 0; gi < 8; gi++)
+                    if (g_rt_remap[gi] == (uint8_t)k && ((st.color_state[0] >> gi) & 1)) { att_blend = true; break; }
                 const char *why = fa_n >= 4 ? "more than 4" :
                                   i >= 64 ? "slot >= 64" :
                                   (tx->type != TEXTYPE_2D || tx->shadow || tx->is_array || tx->is_image) ? "not plain 2D" :
                                   t->samples > 1 ? "MSAA" :
                                   rt_kind(att_fmt) != 0 ? "integer RT" :
-                                  samp_fmt != att_fmt ? "view format mismatch" : NULL;
+                                  samp_fmt != att_fmt ? "view format mismatch" :
+                                  !sw_id ? "non-identity swizzle" :
+                                  att_blend ? "hardware blend enabled" : NULL;
                 if (why) {
                     fa_ok = false;
                     static uint64_t told[16];
@@ -4506,6 +4522,10 @@ static void draw(CmdRec *r, bool indexed) {
                           (int)st.rt.color[0]->height == log_rt_h))
         debug_draw(pr, r, indexed);
     resolve_feedback(&pr, fkey.soft_depth_cmp != 0);
+    if (g_barrier_in_pass) {
+        if (pr->fetch_n) g_barrier_in_pass = false;  // consecutive in-tile fb-fetch stays coherent without breaking the pass
+        else if (enc) { end_pass(); st.rt_dirty = true; }
+    }
     scene_upscale_draw(pr, r);
     // this draw's writes make snapshots of its attachments stale (only slots the FS actually writes)
     uint32_t draw_w = 0;
@@ -4621,6 +4641,7 @@ static void draw(CmdRec *r, bool indexed) {
     begin_pass();
     // Re-apply write mask after begin_pass cleared g_pass_written; mark encoder depth for decomp.
     g_pass_written |= draw_w;
+    g_last_draw_fb_fetch = pr->fetch_n != 0;
     // Trace Equal (or soft-Equal) draws into scene gbuf color0 — suspect of leaving 32×32 holes.
     {
         static int log_gbuf_eq = -1;
@@ -6007,13 +6028,18 @@ static void exec_list(uint64_t handle, int depth) {
             // sentinel (cmdbuf.c:208); do not break the active pass or flush feedback snapshots on it.
             if (!r->x[0]) break;
             snapshots_flush_fb_dirty("barrier");
-            // Match Vulkan exec.c:11861: ordinary feedback reads end the pass in resolve_feedback(),
-            // while Metal Framebuffer Fetch ([[color(K)]]) stays coherent per-pixel in tile memory
-            // without breaking the pass. Set LARECOMP_BARRIER_END_PASS=1 to force pass breaks.
+            // Only defer end_pass() when the immediately preceding draw in this pass was an in-tile
+            // fb-fetch draw (e.g. consecutive G-buffer decals). All other passes (water, lighting,
+            // terrain-to-decal transition, etc.) end the pass immediately.
             {
                 static int bar_end = -1;
                 if (bar_end < 0) bar_end = getenv("LARECOMP_BARRIER_END_PASS") != NULL;
-                if (bar_end) end_pass();
+                if (!bar_end && enc && !st.rt_dirty && g_last_draw_fb_fetch &&
+                    !g_pend_col_clear && !g_pend_depth_clear && !g_pend_stencil_clear) {
+                    g_barrier_in_pass = true;
+                } else {
+                    end_pass();
+                }
             }
             break;
         case CMD_SET_LINE_WIDTH:
@@ -6030,6 +6056,7 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_SET_TEXTURE_POOL: st.tpool = (NvnDescPool *)(uintptr_t)r->x[0]; break;
         case CMD_SET_SAMPLER_POOL: st.spool = (NvnDescPool *)(uintptr_t)r->x[0]; break;
         case CMD_SET_RENDER_TARGETS: {
+            if (g_barrier_in_pass) end_pass();
             if (g_pend_col_clear || g_pend_depth_clear || g_pend_stencil_clear) {
                 begin_pass();
                 end_pass();
@@ -6054,7 +6081,7 @@ static void exec_list(uint64_t handle, int depth) {
             }
             renderer_promote_rt_scale(ndepth);
             // Live encoder same depth 0x34: keep tile if guest colors are a (possibly reordered) subset.
-            if (enc && !st.rt_dirty && ndepth && ndepth == st.rt.depth && ndepth->format == 0x34 && ncolor <= st.rt.ncolor) {
+            if (enc && !st.rt_dirty && !g_barrier_in_pass && ndepth && ndepth == st.rt.depth && ndepth->format == 0x34 && ncolor <= st.rt.ncolor) {
                 uint8_t remap[8];
                 bool prefix = ncolor <= st.rt.ncolor;
                 for (int i = 0; prefix && i < ncolor; i++) prefix = st.rt.color[i] == guest_cols[i];
@@ -6173,6 +6200,7 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_SET_PRIMITIVE_RESTART: st.prim_restart = r->x[0] != 0; st.restart_index = (uint32_t)r->x[1]; break;
         case CMD_SET_COPY_STRIDES: st.copy_row_stride = r->x[0]; st.copy_image_stride = r->x[1]; break;
         case CMD_CLEAR_COLOR: {
+            if (g_barrier_in_pass) end_pass();
             int index = (int)r->x[0];
             static int log_clears = -1;  // LARECOMP_LOG_CLEARS: every colour clear (frame, target size, mask, scissor)
             if (log_clears < 0) log_clears = getenv("LARECOMP_LOG_CLEARS") != NULL;
@@ -6236,6 +6264,7 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         }
         case CMD_CLEAR_DEPTH_STENCIL:
+            if (g_barrier_in_pass) end_pass();
             if (st.rt.depth) {
                 snap_reason = "clear-depth"; snapshots_invalidate(st.rt.depth);
                 {
