@@ -1965,6 +1965,10 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
     static double fps_iv = -1, prev_present, max_gap;  // LARECOMP_FPS_INTERVAL=<s>: fps line period (default 2)
     if (fps_iv < 0) fps_iv = getenv("LARECOMP_FPS_INTERVAL") ? atof(getenv("LARECOMP_FPS_INTERVAL")) : 2.0;
     if (prev_present > 0 && now - prev_present > max_gap) max_gap = now - prev_present;
+    {   // (renderer.m: LARECOMP_HITCH_MS - what a slow frame did, next to the frame before and after it)
+        extern void renderer_hitch_frame(uint64_t frame, double gap_ms);
+        renderer_hitch_frame(total_frames, prev_present > 0 ? (now - prev_present) * 1000.0 : 0);
+    }
     prev_present = now;
     if (now - last_fps_time >= fps_iv) {
         extern const char *game_level_name(void);

@@ -145,6 +145,8 @@ static int stat_compiles;
 static inline double now_ms(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
 #define TIMED_COMPILE(expr) ({ double t0_ = now_ms(); __auto_type r_ = (expr); stat_compile_ms += now_ms() - t0_; stat_compiles++; r_; })
 
+static void hitch_rebase_after_stats(void);
+
 const char *renderer_stats(void) {
     static int dumps;
     if (dumps++ < 3) {
@@ -170,6 +172,7 @@ const char *renderer_stats(void) {
     stat_draws = stat_skipped = stat_passes = stat_dispatches = stat_flushes = stat_wait_ns = 0;
     memset(stat_wait_by, 0, sizeof stat_wait_by); memset(stat_wait_n, 0, sizeof stat_wait_n);
     stat_gpu_s = 0;
+    hitch_rebase_after_stats();
     return stats_text;
 }
 
@@ -361,6 +364,154 @@ static NvnTexture *g_enc_colors[8];
 static int g_enc_ncolor;
 static NvnTexture *g_light_wrt[8];
 static uint64_t g_cur_fs_hash;  // last bound FS hash (draw)
+
+// ---- Hitch log. A present that comes LARECOMP_HITCH_MS (default 50; 0: off) or more after the last one logs what the
+// renderer did in that frame, in the frame before (the baseline) and in the frame after (GPU time is counted when a
+// command buffer completes, so the hitch frame's own GPU work mostly lands there): draws, passes and the big ones (>= 1
+// MP: on a tile GPU each one stores its attachments and, with Load, reads them back), feedback copies and depth
+// detours with the FS that caused them, compiles, CPU waits on the GPU, GPU time, textures created. Compare the
+// "before" and "HITCH" rows: what the hit adds shows as extra rows / larger counts.
+#define HITCH_FB 10
+#define HITCH_BP 24
+typedef struct {
+    uint64_t frame;
+    double gap_ms;
+    uint64_t draws, skipped, passes, dispatches, flushes, fbcopies, fbpx, fbdet, wait_ticks;
+    int compiles, tex_new, bigpasses, nfb, nbp;
+    double compile_ms, gpu_ms;
+    struct { uint64_t fs; uint32_t w, h, px; uint8_t depth, detour; } fb[HITCH_FB];
+    struct { uint64_t fs; uint32_t w, h; uint8_t loads, ncol; } bp[HITCH_BP];
+} HitchRow;
+static HitchRow hitch_cur, hitch_prev;
+static struct {
+    uint64_t draws, skipped, passes, dispatches, flushes, fbcopies, fbpx, fbdet, wait_ticks;
+    int compiles, tex;
+    double compile_ms, gpu_s;
+} hitch_base;
+
+static void hitch_note_fb(NvnTexture *t, uint64_t px, bool depth, bool detour) {
+    HitchRow *r = &hitch_cur;
+    if (r->nfb >= HITCH_FB) return;
+    r->fb[r->nfb].fs = g_cur_fs_hash;
+    r->fb[r->nfb].w = t ? t->width : 0;
+    r->fb[r->nfb].h = t ? t->height : 0;
+    r->fb[r->nfb].px = (uint32_t)px;
+    r->fb[r->nfb].depth = depth;
+    r->fb[r->nfb].detour = detour;
+    r->nfb++;
+}
+
+static void hitch_note_pass(MTLRenderPassDescriptor *rp, int pw, int ph) {
+    if ((int64_t)pw * ph < 1000000) return;
+    HitchRow *r = &hitch_cur;
+    r->bigpasses++;
+    if (r->nbp >= HITCH_BP) return;
+    int loads = 0, ncol = 0;
+    for (int i = 0; i < 8; i++) {
+        if (!rp.colorAttachments[i].texture) continue;
+        ncol++;
+        if (rp.colorAttachments[i].loadAction == MTLLoadActionLoad) loads++;
+    }
+    if (rp.depthAttachment.texture && rp.depthAttachment.loadAction == MTLLoadActionLoad) loads++;
+    if (rp.stencilAttachment.texture && rp.stencilAttachment.loadAction == MTLLoadActionLoad) loads++;
+    r->bp[r->nbp].fs = g_cur_fs_hash;
+    r->bp[r->nbp].w = (uint32_t)pw;
+    r->bp[r->nbp].h = (uint32_t)ph;
+    r->bp[r->nbp].loads = (uint8_t)loads;
+    r->bp[r->nbp].ncol = (uint8_t)ncol;
+    r->nbp++;
+}
+
+// renderer_stats zeroed the window counters: the next frame's deltas start from 0
+static void hitch_rebase_after_stats(void) {
+    hitch_base.draws = hitch_base.skipped = hitch_base.passes = hitch_base.dispatches = hitch_base.flushes = 0;
+    hitch_base.fbcopies = hitch_base.fbpx = hitch_base.fbdet = hitch_base.wait_ticks = 0;
+    hitch_base.compiles = 0;
+    hitch_base.compile_ms = 0;
+    hitch_base.gpu_s = 0;
+}
+
+static void hitch_print(const char *tag, const HitchRow *r) {
+    LOG("[hitch] %-6s frame %llu gap %.0f ms | draws %llu skipped %llu passes %llu (big %d) dispatches %llu flushes %llu | "
+        "fbcopy %llu (%.2f MP) detour %llu | compile %d/%.0f ms | cpu wait %.1f ms | gpu %.1f ms | tex %+d\n",
+        tag, (unsigned long long)r->frame, r->gap_ms, (unsigned long long)r->draws, (unsigned long long)r->skipped,
+        (unsigned long long)r->passes, r->bigpasses, (unsigned long long)r->dispatches, (unsigned long long)r->flushes,
+        (unsigned long long)r->fbcopies, r->fbpx / 1e6, (unsigned long long)r->fbdet, r->compiles, r->compile_ms,
+        r->wait_ticks / 1e6 * 125.0 / 3.0, r->gpu_ms, r->tex_new);
+    for (int i = 0; i < r->nfb; i++)
+        LOG("[hitch]          %s %s %ux%u %.2f MP fs %016llx\n", r->fb[i].detour ? "detour" : "fbcopy",
+            r->fb[i].depth ? "DEPTH" : "COLOR", r->fb[i].w, r->fb[i].h, r->fb[i].px / 1e6, (unsigned long long)r->fb[i].fs);
+    for (int i = 0; i < r->nbp; i++)
+        LOG("[hitch]          pass %ux%u %d color, %d loaded, fs %016llx\n", r->bp[i].w, r->bp[i].h, r->bp[i].ncol,
+            r->bp[i].loads, (unsigned long long)r->bp[i].fs);
+}
+
+// Called by metal.m at each present (render thread) with the time since the previous present.
+void renderer_hitch_frame(uint64_t frame, double gap_ms) {
+    // (unset: 2.5 frame periods at the current target, at least 40 ms - two dropped frames at 60 fps, one at 30)
+    static int env_thr = -2;
+    if (env_thr == -2) { const char *e = getenv("LARECOMP_HITCH_MS"); env_thr = e ? atoi(e) : -1; }
+    int thr = env_thr;
+    if (thr < 0) {
+        extern uint64_t framepace_period_ns(void);
+        thr = (int)(framepace_period_ns() * 2.5 / 1e6);
+        if (thr < 40) thr = 40;
+    }
+    extern int g_tex_live;
+    HitchRow *r = &hitch_cur;
+    int compiles = __atomic_load_n(&stat_compiles, __ATOMIC_RELAXED);
+    double compile_ms = stat_compile_ms, gpu_s = stat_gpu_s;
+    r->frame = frame;
+    r->gap_ms = gap_ms;
+    r->draws = stat_draws - hitch_base.draws;
+    r->skipped = stat_skipped - hitch_base.skipped;
+    r->passes = stat_passes - hitch_base.passes;
+    r->dispatches = stat_dispatches - hitch_base.dispatches;
+    r->flushes = stat_flushes - hitch_base.flushes;
+    r->fbcopies = stat_feedback_copies - hitch_base.fbcopies;
+    r->fbpx = stat_feedback_px - hitch_base.fbpx;
+    r->fbdet = stat_fb_detour - hitch_base.fbdet;
+    r->wait_ticks = stat_wait_ns - hitch_base.wait_ticks;
+    r->compiles = compiles - hitch_base.compiles;
+    r->compile_ms = compile_ms - hitch_base.compile_ms;
+    r->gpu_ms = (gpu_s - hitch_base.gpu_s) * 1000.0;
+    r->tex_new = g_tex_live - hitch_base.tex;
+    if (r->compiles < 0) r->compiles = 0;
+    if (r->compile_ms < 0) r->compile_ms = 0;
+    if (r->gpu_ms < 0) r->gpu_ms = 0;
+    hitch_base.draws = stat_draws;
+    hitch_base.skipped = stat_skipped;
+    hitch_base.passes = stat_passes;
+    hitch_base.dispatches = stat_dispatches;
+    hitch_base.flushes = stat_flushes;
+    hitch_base.fbcopies = stat_feedback_copies;
+    hitch_base.fbpx = stat_feedback_px;
+    hitch_base.fbdet = stat_fb_detour;
+    hitch_base.wait_ticks = stat_wait_ns;
+    hitch_base.compiles = compiles;
+    hitch_base.compile_ms = compile_ms;
+    hitch_base.gpu_s = gpu_s;
+    hitch_base.tex = g_tex_live;
+    static bool after;
+    static int nlogged;
+    static uint64_t last_logged;
+    if (thr > 0) {
+        if (after) {
+            hitch_print("after", r);
+            after = false;
+        } else if (gap_ms >= thr && frame > 300 && nlogged < 1000 && frame - last_logged >= 30) {
+            nlogged++;
+            last_logged = frame;
+            extern const char *game_level_name(void);
+            LOG("[hitch] ---- %.0f ms frame (threshold %d ms), level %s ----\n", gap_ms, thr, game_level_name());
+            hitch_print("before", &hitch_prev);
+            hitch_print("HITCH", r);
+            after = true;
+        }
+    }
+    hitch_prev = *r;
+    memset(&hitch_cur, 0, sizeof hitch_cur);
+}
 static uint64_t g_depth_write_seq;  // bumped whenever any depth attachment/texture is written or cleared
 uint64_t renderer_present_count(void);  // metal.m total_frames
 // Guest color slot -> metal attachment index for sticky encoder (identity: g_rt_remap[i]=i).
@@ -1828,6 +1979,7 @@ static void begin_pass(void) {
         if (!ph_min || ah < ph_min) ph_min = ah;
     }
     g_enc_pw = pw_min; g_enc_ph = ph_min;
+    hitch_note_pass(rp, pw_min, ph_min);
     enc = [cb() renderCommandEncoderWithDescriptor:rp];
     enc_cache_reset();
     g_enc_depth = st.rt.depth;
@@ -2306,7 +2458,7 @@ static int rt_kind(uint32_t f) {
 #define PROG_TAB 4096
 static struct { uint64_t key; void *prog; } prog_tab[PROG_TAB];
 
-// Shader warm-up cache: every translated shader's MSL is kept in cache/shaders/ (v_/f_<hash>.metal). At startup
+// Shader warm-up cache: every translated shader's MSL is kept in cache/shaders/ (v_/f_/c_<hash>.metal). At startup
 // they're all compiled once on a background queue, which fills Metal's own on-disk shader cache so that a later
 // first use in-game costs ~0.1 ms instead of ~40 ms. Delete cache/ to reset it.
 static uint64_t fnv64(const char *t) {
@@ -2315,17 +2467,20 @@ static uint64_t fnv64(const char *t) {
     return h;
 }
 
+static void shader_cache_note_stage(char kind, const char *msl) {
+    if (!msl) return;
+    static dispatch_once_t made_once;
+    dispatch_once(&made_once, ^{ mkdir("cache", 0755); mkdir("cache/shaders", 0755); });
+    char path[96];
+    snprintf(path, sizeof path, "cache/shaders/%c_%016llx.metal", kind, (unsigned long long)fnv64(msl));
+    if (access(path, F_OK) == 0) return;
+    FILE *f = fopen(path, "w");
+    if (f) { fputs(msl, f); fclose(f); }
+}
+
 static void shader_cache_note(const char *vs, const char *fs) {
-    static int made;
-    if (!made) { made = 1; mkdir("cache", 0755); mkdir("cache/shaders", 0755); }
-    const char *src[2] = {vs, fs};
-    for (int i = 0; i < 2; i++) {
-        char path[96];
-        snprintf(path, sizeof path, "cache/shaders/%c_%016llx.metal", i ? 'f' : 'v', (unsigned long long)fnv64(src[i]));
-        if (access(path, F_OK) == 0) continue;
-        FILE *f = fopen(path, "w");
-        if (f) { fputs(src[i], f); fclose(f); }
-    }
+    shader_cache_note_stage('v', vs);
+    shader_cache_note_stage('f', fs);
 }
 
 static pthread_mutex_t g_translate_lock = PTHREAD_MUTEX_INITIALIZER;  // guards non-reentrant maxwell_translate
@@ -2341,7 +2496,7 @@ static dispatch_queue_t shader_build_queue(void) {
 
 void shader_cache_warm(void) {
     static int started;
-    if (started++ || getenv("LARECOMP_NO_SHADER_WARM")) return;
+    if (__atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL) || getenv("LARECOMP_NO_SHADER_WARM")) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         DIR *d = opendir("cache/shaders");
         if (!d) return;
@@ -2351,12 +2506,19 @@ void shader_cache_warm(void) {
         int n = 0;
         struct dirent *e;
         while ((e = readdir(d))) {
-            if (e->d_name[0] != 'v' && e->d_name[0] != 'f') continue;
+            char kind = e->d_name[0];
+            if (kind != 'v' && kind != 'f' && kind != 'c') continue;
             char path[300];
             snprintf(path, sizeof path, "cache/shaders/%s", e->d_name);
             NSString *src = [NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:nil];
             if (!src) continue;
-            @autoreleasepool { (void)[dev newLibraryWithSource:src options:e->d_name[0] == 'v' ? vopts : nil error:nil]; }
+            @autoreleasepool {
+                id<MTLLibrary> lib = [dev newLibraryWithSource:src options:kind == 'v' ? vopts : nil error:nil];
+                if (kind == 'c' && lib) {
+                    id<MTLFunction> fn = [lib newFunctionWithName:@"main0"];
+                    if (fn) (void)[dev newComputePipelineStateWithFunction:fn error:nil];
+                }
+            }
             n++;
         }
         closedir(d);
@@ -2884,6 +3046,7 @@ static void resolve_feedback(Prog *pr, bool soft_depth) {
                     st.rt_dirty = true;
                     fb_detour_active = true;
                     stat_fb_detour++;
+                    hitch_note_fb(t, 0, true, true);
                     static int nlog;
                     if (getenv("LARECOMP_LOG_FEEDBACK") && nlog++ < 12)
                         LOG("[feedback] depth detour (no copy) fs %016llx %ux%u fmt %#x\n", (unsigned long long)g_cur_fs_hash,
@@ -2928,9 +3091,11 @@ static void resolve_feedback(Prog *pr, bool soft_depth) {
                         sourceSize:MTLSizeMake(cw, ch, 1) toTexture:dst destinationSlice:0 destinationLevel:0
                  destinationOrigin:MTLOriginMake((NSUInteger)rx0, (NSUInteger)ry0, 0)];
                 stat_feedback_px += (uint64_t)cw * ch;
+                hitch_note_fb(t, (uint64_t)cw * ch, t == st.rt.depth, false);
             } else {
                 [b copyFromTexture:src toTexture:dst];
                 if (src) stat_feedback_px += (uint64_t)src.width * src.height;
+                hitch_note_fb(t, src ? (uint64_t)src.width * src.height : 0, t == st.rt.depth, false);
                 rx0 = 0; ry0 = 0; rx1 = src ? (int)src.width : 0; ry1 = src ? (int)src.height : 0;
             }
             [b endEncoding];
@@ -3319,41 +3484,91 @@ static void bind_cbufs(int stage, ShaderInfo *si) {
 // Compute driver constants (c0): 0x200 work group counts, 0x210 + 16*i uniform buffers (compute has
 // few hardware cbuf slots, so the compiler reads the rest through global memory), 0x310 + 16*i
 // storage buffers; each table entry is {addr_lo, addr_hi, size, 0}.
-typedef struct { id<MTLComputePipelineState> pipe; ShaderInfo *si; uint32_t local[3]; bool failed; } CsProg;
+@interface CsProg : NSObject {
+@public
+    id<MTLComputePipelineState> pipe;
+    ShaderInfo *si;
+    uint32_t local[3];
+    bool failed;
+    bool ready;  // pipeline compiled (async compile: dispatches skip until then; accessed via __atomic_*)
+}
+@end
+@implementation CsProg
+@end
+
 static NSMutableDictionary *g_cs_progs;  // code address -> CsProg
 
-static CsProg *compute_program(NvnProgram *p) {
-    NvnShaderStage *ss = &p->stages[5];
-    if (!ss->code_addr) return NULL;
-    NSValue *key = [NSValue valueWithPointer:(void *)(uintptr_t)ss->code_addr];
-    NSMutableDictionary *progs = g_cs_progs;
-    if (!progs) progs = g_cs_progs = [NSMutableDictionary new];
-    NSValue *v = progs[key];
-    if (v) { CsProg *cp = v.pointerValue; return cp->failed ? NULL : cp; }
-    CsProg *cp = calloc(1, sizeof *cp);
-    progs[key] = [NSValue valueWithPointer:cp];
+static void translate_and_compile_compute(CsProg *cp, uint64_t code_addr, size_t cmax) {
     pthread_mutex_lock(&g_translate_lock);
     maxwell_gmem_base = HEAP_BASE;
     maxwell_gmem_size = HEAP_MAX;
     ShaderKey k = {0};
-    cp->si = maxwell_translate((const uint8_t *)(uintptr_t)ss->code_addr, ss->const_offset ? ss->const_offset : 0x10000, STAGE_COMPUTE, &k);
+    ShaderInfo *si = maxwell_translate((const uint8_t *)(uintptr_t)code_addr, cmax, STAGE_COMPUTE, &k);
     pthread_mutex_unlock(&g_translate_lock);
-    if (!cp->si->msl) { LOG("[compute] translate failed: %s (code %llx)\n", cp->si->error, ss->code_addr); cp->failed = true; return NULL; }
+    cp->si = si;
+    if (!si->msl) {
+        LOG("[compute] translate failed: %s (code %llx)\n", si->error, (unsigned long long)code_addr);
+        __atomic_store_n(&cp->failed, true, __ATOMIC_RELEASE);
+        return;
+    }
+    shader_cache_note_stage('c', si->msl);
+    NSError *err = nil;
+    double t0 = now_ms();
+    NSString *salt = getenv("LARECOMP_SHADER_SALT") ? [NSString stringWithFormat:@"\n// %s\n", getenv("LARECOMP_SHADER_SALT")] : @"";
+    id<MTLLibrary> lib = [dev newLibraryWithSource:[@(si->msl) stringByAppendingString:salt] options:nil error:&err];
+    id<MTLFunction> f = lib ? [lib newFunctionWithName:@"main0"] : nil;
+    id<MTLComputePipelineState> pipe = f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
+    double dt = now_ms() - t0;
+    __atomic_fetch_add(&stat_compiles, 1, __ATOMIC_RELAXED);
+    @synchronized(cache) { stat_compile_ms += dt; }
+    if (!pipe) {
+        LOG("[compute] compile failed: %s\n%s\n", err.localizedDescription.UTF8String, si->msl);
+        __atomic_store_n(&cp->failed, true, __ATOMIC_RELEASE);
+        return;
+    }
+    cp->pipe = pipe;
+    LOG("[compute] program %llx: local size %ux%ux%u, %d cbufs mask %#x (%.1f ms)\n",
+        (unsigned long long)code_addr, cp->local[0], cp->local[1], cp->local[2], 0, si->cbuf_mask, dt);
+    __atomic_store_n(&cp->ready, true, __ATOMIC_RELEASE);
+}
+
+static CsProg *compute_program(NvnProgram *p) {
+    shader_cache_warm();
+    NvnShaderStage *ss = &p->stages[5];
+    if (!ss->code_addr) return nil;
+    static int sync_cs = -1, sync_tr = -1;
+    if (sync_cs < 0) sync_cs = getenv("LARECOMP_SYNC_COMPUTE") != NULL;
+    if (sync_tr < 0) sync_tr = getenv("LARECOMP_SYNC_TRANSLATE") != NULL;
+    bool force_sync = sync_shaders() || sync_cs || sync_tr;
+    NSValue *key = [NSValue valueWithPointer:(void *)(uintptr_t)ss->code_addr];
+    NSMutableDictionary *progs = g_cs_progs;
+    if (!progs) progs = g_cs_progs = [NSMutableDictionary new];
+    CsProg *cp = progs[key];
+    if (cp) {
+        if (force_sync && !__atomic_load_n(&cp->ready, __ATOMIC_ACQUIRE) && !__atomic_load_n(&cp->failed, __ATOMIC_ACQUIRE)) {
+            while (!__atomic_load_n(&cp->ready, __ATOMIC_ACQUIRE) && !__atomic_load_n(&cp->failed, __ATOMIC_ACQUIRE)) usleep(200);
+        }
+        return __atomic_load_n(&cp->failed, __ATOMIC_ACQUIRE) ? nil : cp;
+    }
+    cp = [CsProg new];
     for (int i = 0; i < 3; i++) {
         cp->local[i] = ss->control ? *(const uint32_t *)(ss->control + 0x748 + 4 * i) : 1;
         if (!cp->local[i]) cp->local[i] = 1;
     }
-    NSError *err = nil;
-    id<MTLLibrary> lib = TIMED_COMPILE([dev newLibraryWithSource:@(cp->si->msl) options:nil error:&err]);
-    id<MTLFunction> f = lib ? [lib newFunctionWithName:@"main0"] : nil;
-    cp->pipe = f ? TIMED_COMPILE([dev newComputePipelineStateWithFunction:f error:&err]) : nil;
-    if (!cp->pipe) {
-        LOG("[compute] compile failed: %s\n%s\n", err.localizedDescription.UTF8String, cp->si->msl);
-        cp->failed = true;
-        return NULL;
+    progs[key] = cp;
+    uint64_t code_addr = ss->code_addr;
+    size_t cmax = ss->const_offset ? ss->const_offset : 0x10000;
+    if (force_sync) {
+        translate_and_compile_compute(cp, code_addr, cmax);
+        return __atomic_load_n(&cp->failed, __ATOMIC_ACQUIRE) ? nil : cp;
     }
-    LOG("[compute] program %llx: local size %ux%ux%u, %d cbufs mask %#x\n", ss->code_addr, cp->local[0], cp->local[1],
-        cp->local[2], 0, cp->si->cbuf_mask);
+    // Translate Maxwell->MSL, write shader cache, and build compute PSO off the render thread
+    // (dispatches using this program skip until ready, matching graphics shader compilation).
+    dispatch_async(shader_build_queue(), ^{
+        @autoreleasepool {
+            translate_and_compile_compute(cp, code_addr, cmax);
+        }
+    });
     return cp;
 }
 
@@ -3388,17 +3603,23 @@ static bool compute_snap_invalidate(void) {
 static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     static int snap_narrow = -1;
     if (snap_narrow < 0) { const char *e = getenv("LARECOMP_COMPUTE_SNAP_NARROW"); snap_narrow = !(e && !strcmp(e, "0")); }
-    CsProg *cp = NULL;
-    bool depth_touched = true;
-    if (snap_narrow && st.program && gx && gy && gz) {
-        cp = compute_program(st.program);
-        if (cp && !cp->si->uses_gmem_store) depth_touched = false;  // read-only compute: sources unchanged
-        else if (cp) depth_touched = compute_snap_invalidate();
+    if (!st.program || !gx || !gy || !gz) {
+        snap_reason = "compute";
+        snapshots_invalidate(NULL);
+        g_depth_write_seq++;
+        return;
     }
-    if (!cp) { snap_reason = "compute"; snapshots_invalidate(NULL); }
+    CsProg *cp = compute_program(st.program);
+    if (!cp || !__atomic_load_n(&cp->ready, __ATOMIC_ACQUIRE)) { stat_skipped++; return; }
+    bool depth_touched = true;
+    if (snap_narrow) {
+        if (!cp->si->uses_gmem_store) depth_touched = false;  // read-only compute: sources unchanged
+        else depth_touched = compute_snap_invalidate();
+    } else {
+        snap_reason = "compute";
+        snapshots_invalidate(NULL);
+    }
     if (depth_touched) g_depth_write_seq++;
-    if (!st.program || !gx || !gy || !gz) return;
-    if (!cp) { cp = compute_program(st.program); if (!cp) return; }
     static int trace = -1;
     if (trace < 0) trace = getenv("LARECOMP_TRACE_CS") != NULL;
 #define CST(x) do { if (trace) { fprintf(stderr, "[cs] %s\n", x); fflush(stderr); } } while (0)
@@ -3995,17 +4216,20 @@ static void draw(CmdRec *r, bool indexed) {
         }
         fkey.soft_depth_cmp = soft;
     }
-    // Offscreen persistent bake targets (sky dome cubemap, reflection probes, 3D noise/LUTs, small <=512 LUTs):
-    // compile synchronously so one-shot load-time bakes are never skipped (prevents stuck black/brown/grey sky).
-    static int no_sync_bake = -1;
+    // Offscreen persistent bake targets (3D noise/LUTs, 2D array, cubemap, cubemap array): compile
+    // synchronously so one-shot load-time bakes are never skipped (prevents stuck black/brown/grey sky).
+    // Small 2D offscreen targets (<=512) are excluded by default because combat VFX/UI buffers hit them
+    // and caused render-thread hitches; set LARECOMP_SYNC_BAKE_SMALL=1 to restore the old broad check.
+    static int no_sync_bake = -1, sync_bake_small = -1;
     if (no_sync_bake < 0) no_sync_bake = getenv("LARECOMP_NO_SYNC_BAKE") != NULL;
+    if (sync_bake_small < 0) sync_bake_small = getenv("LARECOMP_SYNC_BAKE_SMALL") != NULL;
     bool sync_bake = false;
     if (!no_sync_bake) {
         for (int i = 0; i < st.rt.ncolor && i < 8; i++) {
             NvnTexture *t = st.rt.color[i];
             if (!t) continue;
             if (t->target == 2 || t->target == 4 || t->target == 8 || t->target == 9 ||
-                (t->width <= 512 && t->height <= 512 && renderer_texture_group(t) == 0)) {
+                (sync_bake_small && t->width <= 512 && t->height <= 512 && renderer_texture_group(t) == 0)) {
                 sync_bake = true;
                 break;
             }
