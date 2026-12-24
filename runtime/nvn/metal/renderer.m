@@ -1376,9 +1376,21 @@ static id<MTLTexture> view_cached(id<MTLTexture> base, uint64_t params, id<MTLTe
 }
 
 // The view of `base` (t's Metal texture, or a same-shaped copy of it) that the NVN view selects.
+// Block-compressed (BC/PVRTC/ETC/EAC/ASTC) Metal formats: a view may not switch between these and uncompressed.
+static inline bool mtl_pf_compressed(MTLPixelFormat pf) { return pf >= 130 && pf <= 235; }
+
 static id<MTLTexture> view_of(id<MTLTexture> base, NvnTexture *t, const NvnTextureView *v, bool has_view, bool render) {
     if (!has_view || !v->setmask) return base;
     MTLPixelFormat pf = (v->setmask & 4) ? ((t && v->format == t->format) ? base.pixelFormat : renderer_pixel_format(v->format)) : base.pixelFormat;
+    if (pf != base.pixelFormat && mtl_pf_compressed(pf) != mtl_pf_compressed(base.pixelFormat)) {
+        // Metal aborts on such a view (e.g. BC4_RUnorm as RGBA16Uint, the game's block-grid draws). Keep the base's
+        // format: sampling reads the texture as it is; a render target of it is dropped (not renderable anyway).
+        static int nlog;
+        if (nlog++ < 10) LOG("[view] incompatible %lu -> %lu (nvn %#x -> %#x)%s\n", (unsigned long)base.pixelFormat,
+                             (unsigned long)pf, t ? t->format : 0, v->format, render ? ", render target dropped" : "");
+        if (render && mtl_pf_compressed(base.pixelFormat)) return nil;
+        pf = base.pixelFormat;
+    }
     NSUInteger lv0 = (v->setmask & 1) ? v->base_level : 0;
     NSUInteger nlv = (v->setmask & 1) && v->num_levels ? v->num_levels : base.mipmapLevelCount - lv0;
     NSUInteger ly0 = (v->setmask & 2) ? v->min_layer : 0;
@@ -1537,7 +1549,18 @@ static BcShadowSlot *bc_slot_get(NvnTexture *t, uint32_t pf, uint32_t bsize) {
     if (s) return s;
     int free_i = -1;
     for (int i = 0; i < 8; i++) if (!bc_slots[i].tex) { free_i = i; break; }
-    if (free_i < 0) return NULL;
+    if (free_i < 0) {
+        // All slots taken: evict a resolved one (round robin). Slots used to live until their texture was destroyed,
+        // so after 8 different BC targets every further block-grid draw fell through to an uncompressed view of the
+        // BC texture, which Metal rejects with an abort (BC4_RUnorm viewed as RGBA16Uint, after ~25 min of play).
+        static int next_evict;
+        for (int k = 0; k < 8; k++) {
+            int i = (next_evict + k) & 7;
+            if (!bc_slots[i].dirty) { free_i = i; next_evict = (i + 1) & 7; break; }
+        }
+        if (free_i < 0) return NULL;
+        bc_slot_drop(&bc_slots[free_i]);
+    }
     MTLTextureDescriptor *d = [MTLTextureDescriptor new];
     d.textureType = t->target == 2 ? MTLTextureType3D : t->target == 4 ? MTLTextureType2DArray : MTLTextureType2D;
     d.pixelFormat = (MTLPixelFormat)pf;
@@ -1816,6 +1839,10 @@ static void begin_pass(void) {
                 if (!w) { renderer_texture_scale(t, &pass_sx, &pass_sy); w = (int)sh->tex.width; h = (int)sh->tex.height; }
                 continue;
             }
+            // No shadow: a block-sized view of the BC texture is not allowed in Metal - drop the attachment.
+            static int nlog;
+            if (nlog++ < 4) LOG("[metal] BC target fmt %#x: no block-grid shadow, attachment %d skipped\n", t->format, i);
+            continue;
         }
         if (t->target == 2) {
             // 3D target: the CPU may have filled the volume (BOTW's 32x32x32 noise) before drawing its mips - upload
