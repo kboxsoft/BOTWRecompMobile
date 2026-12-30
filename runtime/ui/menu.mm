@@ -19,6 +19,10 @@
 #include "imgui_internal.h"  // (NavCursorVisible)
 #include "osk.h"
 #include "coop_menu.h"
+#ifdef __ANDROID__
+#include "../benchmark.h"
+#include "benchmark_ui.h"
+#endif
 extern "C" bool coop_draw_pending(void);  // (ui/coop_draw.mm: co-op names over heads, map arrows)
 extern "C" void coop_draw_overlay(void);
 extern "C" bool coop_player_position(float p[3]);  // (coop.c: Link's position, 1.9.0)
@@ -44,7 +48,9 @@ void controls_bindings_draw(float scale);  // controls_ui.mm
 #include "../paths.h"
 #include "../cheats.h"
 #include "../cheatvm.h"
-int vk_fg_status(const char **why);  // (vulkan/lsfg/lsfg_present.c: frame generation)
+int vk_framegen_status(const char **why);  // (vulkan/s2nfg.c: frame generation, LSFG or S2NFG)
+bool vk_nsr_offered(const char **why);     // (vulkan/s2nsr.c: the NPU upscaler)
+int vk_nsr_status(const char **why);
 bool framepace_thermal_capped(void);  // hle/framepace.c: the thermal cap holds 60 / 45 fps at 30 now
 #ifdef __ANDROID__  // (frame generation is Vulkan/Android only: BOTW_LSFG)
 int vk_fg_status(const char **why);  // (vulkan/lsfg/lsfg_present.c)
@@ -98,6 +104,9 @@ extern "C" void menu_request_close(void) { set_open(false); }  // (ui/touch_cont
 #endif
 static void set_open(bool open) {
     if (open == g_open.load()) return;
+#ifdef __ANDROID__
+    if (open && benchmark_running()) return;  // (Video > Benchmark: only its own Stop)
+#endif
     g_open.store(open);
     input_reset();  // nothing held while the menu had focus leaks into the game
     bind_capture_cancel();
@@ -171,7 +180,11 @@ static std::atomic<int> g_kbd{0};  // 1 open, 2 confirmed, 3 cancelled
 static std::atomic<bool> g_last_pad{false};
 static char g_kbd_text[96];
 static int g_kbd_max = 8;
+#ifdef __ANDROID__
+static bool capturing() { return g_open.load() || g_kbd.load() == 1 || benchmark_running(); }  // (a benchmark: the player's controls are off)
+#else
 static bool capturing() { return g_open.load() || g_kbd.load() == 1; }
+#endif
 // The game gets no input while this is true (runtime/hle/input.c): menu or name entry up.
 extern "C" bool menu_input_captured(void) { return capturing(); }
 
@@ -186,6 +199,18 @@ bool menu_handle_event(const SDL_Event *e) {
                 e->type == SDL_EVENT_FINGER_DOWN || e->type == SDL_EVENT_FINGER_UP ? e->tfinger.x : e->button.x,
                 e->type == SDL_EVENT_FINGER_DOWN || e->type == SDL_EVENT_FINGER_UP ? e->tfinger.y : e->button.y, (int)g_open.load());
     }
+#ifdef __ANDROID__
+    if (benchmark_running()) {  // (a finger on its Stop goes on to ImGui below; the buttons that open the menu ask to stop it)
+        if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat &&
+            (e->key.scancode == SDL_SCANCODE_AC_BACK || e->key.scancode == SDL_SCANCODE_ESCAPE || e->key.scancode == SDL_SCANCODE_F1))
+            benchmark_back_pressed();
+        if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && (e->gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH || e->gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE))
+            benchmark_back_pressed();
+        if (e->type == SDL_EVENT_KEY_DOWN || e->type == SDL_EVENT_KEY_UP || e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+            e->type == SDL_EVENT_GAMEPAD_BUTTON_UP || e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION)
+            return true;
+    }
+#endif
     if (g_open.load() && bind_capture_event(e)) return true;  // Controls tab waiting for a new binding: it takes the press
     if (e->type == SDL_EVENT_KEY_DOWN) g_last_pad = false;
     if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) g_last_pad = true;
@@ -358,6 +383,9 @@ static ImFont *g_font, *g_font_big;
 ImFont *g_overlay_font;  // the performance overlay's (Android's Roboto, as Swap2-Native's): ui/perf_overlay.mm
 static ImFont *g_menu_font, *g_menu_font_big;  // the menu window (Baloo 2); everything else keeps g_font
 static int g_tab, g_tab_request = -2;  // (-2: no request; -1 is the Prelaunch tab)
+// ids (test hooks: LARECOMP_MENU_TAB) as in LAS Recomp, whose game-specific tabs (2-7) are gone
+static const char *const tab_names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods", "Multiplayer",
+                                        "Cheats"};
 static int g_focus_tab = -99;  // put the nav cursor on this tab next frame (-100: the selected one; -99: none)
 static int g_focus_frames;
 
@@ -610,8 +638,13 @@ extern "C" double output_scale_dynamic_factor(void);
 extern "C" bool vk_present_scaled(void);  // (vulkan/exec.c: the last present scaled the final image up - Scaling filter)
 #endif
 
-static void tab_display(void) {
+static void tab_display(bool in_game) {
     float scale = ImGui::GetFontSize() / 34;
+#ifdef __ANDROID__
+    if (benchmark_page(scale, in_game)) return;  // (the benchmark's report, until it is closed)
+#else
+    (void)in_game;
+#endif
     opt_begin("##video", scale);
     opt_page("Video", "Adjust the picture and the performance on your device.");
     opt_section("Display");
@@ -632,6 +665,7 @@ static void tab_display(void) {
     }
 #endif
 #ifdef __ANDROID__
+    benchmark_rows(in_game);
     opt_toggle("Show FPS", &g_settings.show_fps, false,
                "Shows the performance overlay: the frame rate and how the phone is doing. Drag it with a finger to move it; "
                "double-tap it to switch detailed / compact / frame rate only.");
@@ -640,7 +674,7 @@ static void tab_display(void) {
     static bool overlay_open;
     if (g_settings.show_fps) {  // (ui/perf_overlay.mm; LASRecompAndroid's, with Swap2-Native's overlay's settings)
         opt_indent(1);
-        if (opt_action("Overlay settings", overlay_open ? "Hide" : "Show",
+        if (opt_action("Overlay settings", tr(overlay_open ? "Hide" : "Show"),
                        "The overlay's style, size, opacity and background, and what it shows."))
             overlay_open = !overlay_open;
     }
@@ -682,6 +716,13 @@ static void tab_display(void) {
                 if (opt_toggle(it.label, &on, true, it.desc))
                     g_settings.overlay_items = on ? g_settings.overlay_items | it.bit : g_settings.overlay_items & ~it.bit;
             }
+        if (g_settings.overlay_style != 2) {  // (the watts: off by default too)
+            bool on = (g_settings.overlay_items & OVERLAY_POWER) != 0;
+            if (opt_toggle("Power draw", &on, false,
+                           "How many watts the phone is using, screen included, from the battery's own reading once a second. Only "
+                           "off the charger: plugged in, it shows --."))
+                g_settings.overlay_items = on ? g_settings.overlay_items | OVERLAY_POWER : g_settings.overlay_items & ~OVERLAY_POWER;
+        }
         if (g_settings.overlay_style != 2) {  // (detailed and compact - the line shows it after the frame time - and off
                                               // by default: settings.h)
             bool on = (g_settings.overlay_items & OVERLAY_LOW1) != 0;
@@ -762,12 +803,15 @@ static void tab_display(void) {
             static const int fl_mode[] = {0, 2, 1};  // (settings.h gpu_floor: 0 off, 1 on, 2 auto)
             int gi = 0;
             for (int i = 0; i < 3; i++) if (fl_mode[i] == g_settings.gpu_floor) gi = i;
-            if (opt_choice("GPU clock floor", &gi, fl, 3, 0,
-                           "Keeps the GPU's clock up so a frame doesn't cost more GPU time because the clock had dropped "
+            char fld[1600];
+            snprintf(fld, sizeof fld, "%s %s", tr("Keeps the GPU's clock up so a frame doesn't cost more GPU time because the clock had dropped "
                            "while the GPU idled between frames. Auto: only while frames miss their deadline. On: always "
                            "while the game runs. Off (default): the GPU's own governor - the clock is what heats the phone "
                            "and drains the battery, so On and Auto cost both. Applies at once. Adreno GPUs with the "
-                           "Turnip driver."))
+                           "Turnip driver."),
+                     tr("With Frame rate at 20 or 30 fps, On works as Auto: the GPU has time to spare there, and keeping its "
+                        "clock up only drained the battery faster."));
+            if (opt_choice("GPU clock floor", &gi, fl, 3, 0, fld))
                 g_settings.gpu_floor = fl_mode[gi];
         }
         if (sixty)
@@ -785,7 +829,7 @@ static void tab_display(void) {
     {   // Effects (settings.h; vulkan/effects.h): the game's post effects, each one drawn or left out. Folded by default
         static bool fx_open;
         opt_indent(1);
-        if (opt_action("Effects", fx_open ? "Hide" : "Show",
+        if (opt_action("Effects", tr(fx_open ? "Hide" : "Show"),
                        "The game's light and blur effects, each one on or off: turned off, it isn't drawn - a plainer "
                        "picture for less GPU work. For phones that can't keep up, Mali ones above all. Applies at once."))
             fx_open = !fx_open;
@@ -802,27 +846,47 @@ static void tab_display(void) {
                        "but don't light their surroundings.");
             opt_toggle("Light shafts", &g_settings.light_shafts, true,
                        "The beams of light through trees, clouds and openings.");
+            opt_toggle("Grass", &g_settings.grass, true,
+                       "The grass that covers the fields. Off: bare ground, and less work for the GPU where there is a lot of it. "
+                       "Things hidden in the grass are easier to see.");
         }
         opt_indent(-1);
     }
 #ifdef __ANDROID__
-    {   // Frame generation (vulkan/lsfg/lsfg_present.c): Lossless Scaling's LSFG with the player's own Lossless.dll
+    {   // Frame generation: LSFG with the player's own Lossless.dll (vulkan/lsfg/lsfg_present.c), or S2NFG (vulkan/s2nfg.c)
         const char *why = "";
-        int st = vk_fg_status(&why);
+        int st = vk_framegen_status(&why);
+        bool s2nfg = g_settings.fg_engine == FG_S2NFG;
         const char *dll = vk_fg_dll_path();
-        char d[900];
-        snprintf(d, sizeof d, "%s\n\n%s: %s\n%s: %s", tr("Frames made between the game's own with Lossless Scaling's frame "
-                 "generation (LSFG), for a smoother picture: 2x shows one made frame for each of the game's, 3x two, 4x "
-                 "three - as many as the screen's refresh leaves room for. The picture is one game frame behind, and the "
-                 "GPU works more. Needs your own Lossless.dll from Lossless Scaling for Windows (not included): put it "
-                 "in Download/, LSFG/, Documents/Emulation/bios/ or the app's files."),
-                 tr("Lossless.dll"), dll ? dll : tr("not found"), tr("State"),
-                 st == 1 ? tr("generating") : st == 0 ? tr("off") : st == 2 ? tr("on, waiting for a steady frame rate")
-                 : st == 3 ? tr("on, but none fit: the screen refreshes too few times between the game's frames - a higher "
-                                "refresh rate in the phone's display (or game) settings, or a lower Frame rate here, makes room")
-                 : why);
-        opt_toggle("Frame generation (LSFG)", &g_settings.lsfg, false, d);
+        const char *state = st == 1 ? tr("generating") : st == 0 ? tr("off")
+            : st == 2 ? tr(s2nfg ? "on, waiting for the game's 3D world" : "on, waiting for a steady frame rate")
+            : st == 3 ? tr("on, but none fit: the screen refreshes too few times between the game's frames - a higher "
+                           "refresh rate in the phone's display (or game) settings, or a lower Frame rate here, makes room")
+            : why;
+        char d[2048];
+        if (s2nfg)
+            snprintf(d, sizeof d, "%s\n\n%s: %s", tr("Frames made between the game's own by Swap2 Neural Frame Generation "
+                     "(S2NFG), one for each of the game's, for a smoother picture as the camera moves. The GPU works a "
+                     "little more. New and experimental."), tr("State"), state);
+        else
+            snprintf(d, sizeof d, "%s\n\n%s: %s\n%s: %s", tr("Frames made between the game's own with Lossless Scaling's frame "
+                     "generation (LSFG), for a smoother picture: 2x shows one made frame for each of the game's, 3x two, 4x "
+                     "three - as many as the screen's refresh leaves room for. The picture is one game frame behind, and the "
+                     "GPU works more. Needs your own Lossless.dll from Lossless Scaling for Windows (not included): put it "
+                     "in Download/, LSFG/, Documents/Emulation/bios/ or the app's files."),
+                     tr("Lossless.dll"), dll ? dll : tr("not found"), tr("State"), state);
+        opt_toggle("Frame generation", &g_settings.lsfg, false, d);
         if (g_settings.lsfg) {
+            opt_indent(1);
+            static const char *engines[] = {"LSFG", "S2NFG"};
+            opt_choice("Generator", &g_settings.fg_engine, engines, 2, FG_LSFG,
+                       "What makes the frames between the game's own. S2NFG: made from the game's own depth and "
+                       "camera, needs no file and doesn't hold the game's frame back; what moves by itself "
+                       "(characters, animals) stays at the game's frame rate. LSFG: Lossless Scaling's, from the "
+                       "picture alone; needs your own Lossless.dll.", false);
+            opt_indent(-1);
+        }
+        if (g_settings.lsfg && !s2nfg) {
             opt_indent(1);
             static const char *mults[] = {"2x", "3x", "4x"};
             int mi = g_settings.lsfg_mult - 2;
@@ -887,6 +951,14 @@ static void tab_display(void) {
         if (g_settings.res_mode == RES_DYNAMIC && n > 0 && n < (int)sizeof d)
             snprintf(d + n, sizeof d - n, tr(" Dynamic: %.0f%% of the display right now."), output_scale_dynamic_factor() * 100);
         if (opt_choice("Internal resolution", &ri, res, NRES, RES_DEFAULT_AT, d, false)) g_settings.res_mode = res_mode[ri];
+        if (g_settings.res_mode == RES_DYNAMIC) {  // (nvn/output_scale.c dyn_update)
+            opt_indent(1);
+            opt_int("Lowest dynamic resolution", &g_settings.dyn_min, 50, 100, 5, 50, "%d%%",
+                    "How far Dynamic may lower the resolution, as a share of the display. With Output resolution at 900p, 80% "
+                    "keeps the picture between 720p and 900p. Higher: sharper, but the frame rate drops where the GPU can't "
+                    "keep up.");
+            opt_indent(-1);
+        }
     }
     {   // bilinear next to each OS's own upscaler (MetalFX on macOS) or AMD FSR 1 and Snapdragon GSR 1 (Vulkan)
 #ifdef __APPLE__
@@ -895,19 +967,51 @@ static void tab_display(void) {
         const char *ud = "How the image is scaled up to the window when it renders at a lower resolution. MetalFX: Apple's "
                          "upscaler, sharper. Bilinear: plain and soft.";
 #else
-        static const char *ups[] = {"Bilinear", "AMD FSR 1", "Snapdragon GSR 1"};
-        static const int up_mode[] = {UPSCALE_BILINEAR, UPSCALE_FSR1, UPSCALE_SGSR1};
+#ifdef __ANDROID__
+        static const char *ups[] = {"Bilinear", "AMD FSR 1", "Snapdragon GSR 1", "Bicubic", "Bicubic, sharpened", "S2NSR"};
+        static const int up_mode[] = {UPSCALE_BILINEAR, UPSCALE_FSR1, UPSCALE_SGSR1, UPSCALE_BICUBIC, UPSCALE_BICUBIC_SHARP, UPSCALE_S2NSR};
+#else
+        static const char *ups[] = {"Bilinear", "AMD FSR 1", "Snapdragon GSR 1", "Bicubic", "Bicubic, sharpened"};
+        static const int up_mode[] = {UPSCALE_BILINEAR, UPSCALE_FSR1, UPSCALE_SGSR1, UPSCALE_BICUBIC, UPSCALE_BICUBIC_SHARP};
+#endif
         const char *ud = "How the 3D image is scaled up to the screen when it renders at a lower resolution. AMD FSR 1: "
                          "edge-aware upscaling and sharpening, the sharpest, two passes. Snapdragon GSR 1: one light pass, "
-                         "softer and more natural, the faster (made for phones, works on any GPU). Bilinear: plain and soft.";
+                         "softer and more natural, the faster (made for phones, works on any GPU). Bicubic: one pass, smooth, a "
+                         "little sharper than bilinear. Bicubic, sharpened: the same with FSR 1's sharpening after it. "
+                         "Bilinear: plain and soft.";
 #endif
-        enum { NUP = sizeof up_mode / sizeof up_mode[0] };
+        int NUP = sizeof up_mode / sizeof up_mode[0];
         int ui = 1;
+        char udm[2048];
+#ifdef __ANDROID__
+        {   // (S2NSR last: only with the NPU's helper in this APK and an NPU it knows; chosen without them, SGSR 1 is used)
+            const char *no = "";
+            if (!vk_nsr_offered(NULL)) {
+                NUP--;
+                if (g_settings.upscaler == UPSCALE_S2NSR) ui = 2;
+            } else {
+                int n = snprintf(udm, sizeof udm, "%s\n\n%s", tr(ud),
+                                 // (S2nsr.java names the network's file: the APK's own, or the player's)
+                                 getenv("LARECOMP_S2NSR_WEIGHTS") ?
+                                 tr("S2NSR: Swap2 Neural Super Resolution, a small network trained on this game, on the "
+                                    "Snapdragon's NPU. Smoother outlines than FSR 1, but a softer picture. New and "
+                                    "experimental.") :
+                                 tr("S2NSR: Swap2 Neural Super Resolution, FSR 1's upscale corrected by a small "
+                                    "network on the Snapdragon's NPU. There is no network trained on this game "
+                                    "yet, so for now it only sharpens. New and experimental."));
+                if (g_settings.upscaler == UPSCALE_S2NSR && vk_nsr_status(&no) < 0 && n > 0 && n < (int)sizeof udm - 2) {
+                    n += snprintf(udm + n, sizeof udm - n, "\n\n");
+                    snprintf(udm + n, sizeof udm - n, tr("S2NSR isn't working (Snapdragon GSR 1 is used instead): %s"), no);
+                }
+                ud = udm;
+            }
+        }
+#endif
         for (int i = 0; i < NUP; i++) if (up_mode[i] == g_settings.upscaler) ui = i;
-        char udm[768];
+        char udm2[2560];
         if (g_settings.res_mode == RES_MATCH) {  // (renders at the window's size: nothing to scale up)
-            snprintf(udm, sizeof udm, tr("%s\n\nNot used at Match display: the game already renders at your display's resolution."), tr(ud));
-            ud = udm;
+            snprintf(udm2, sizeof udm2, tr("%s\n\nNot used at Match display: the game already renders at your display's resolution."), tr(ud));
+            ud = udm2;
             opt_disable_next();
         }
 #ifdef __ANDROID__
@@ -918,10 +1022,11 @@ static void tab_display(void) {
         if (opt_choice("Upscaler", &ui, ups, NUP, UP_DEFAULT, ud)) g_settings.upscaler = up_mode[ui];
     }
     {   // the final image's lines (nvn/output_scale.c): the screen's, or fewer, scaled up to it when presented
-        static const char *outs[] = {"Auto", "Screen", "1080p", "900p", "720p", "540p"};
-        static const int out_lines[] = {OUT_AUTO, 0, 1080, 900, 720, 540};
+        static const char *outs[] = {"Auto", "Screen", "1440p", "1080p", "900p", "810p", "720p", "630p", "540p"};
+        static const int out_lines[] = {OUT_AUTO, 0, 1440, 1080, 900, 810, 720, 630, 540};
+        enum { NOUT = sizeof out_lines / sizeof out_lines[0] };
         int oi = 1;
-        for (int i = 0; i < 6; i++) if (out_lines[i] == g_settings.out_lines) oi = i;
+        for (int i = 0; i < NOUT; i++) if (out_lines[i] == g_settings.out_lines) oi = i;
         float ox, oy;
         renderer_get_scale(&ox, &oy);
         char od[1280];
@@ -942,7 +1047,7 @@ static void tab_display(void) {
 #else
         enum { OUT_DEFAULT = 1 };
 #endif
-        if (opt_choice("Output resolution", &oi, outs, 6, OUT_DEFAULT, od, false)) g_settings.out_lines = out_lines[oi];
+        if (opt_choice("Output resolution", &oi, outs, NOUT, OUT_DEFAULT, od, false)) g_settings.out_lines = out_lines[oi];
 #ifdef __ANDROID__
         {   // who scales that image up to the screen (nvn/vulkan/device.c swap_size): the GPU's last pass, or the display
             static const char *scalers[] = {"GPU", "Display"};
@@ -1123,8 +1228,8 @@ static void tab_cheats(void) {
     for (int i = 0; i < cheatvm_count(); i++) {
         const char *why = "";
         bool usable = cheatvm_usable(i, &why), v = cheatvm_on(i);
-        char d[200] = "";
-        if (!usable) snprintf(d, sizeof d, tr("Can't run: %s"), why), opt_disable_next();
+        char d[400] = "";
+        if (!usable) snprintf(d, sizeof d, tr("Can't run: %s"), tr(why)), opt_disable_next();
         else if (cheatvm_moved(i) == 2) snprintf(d, sizeof d, "%s", tr("Moved: the offsets inside objects it reaches through pointers were not checked."));
         ImGui::PushID(i);
         if (i18n_want_glyphs(cheatvm_name(i))) g_fonts_again = true;  // (its letters: the fonts have only the menu's, #791)
@@ -1213,8 +1318,8 @@ static void tab_about(void) {
         for (int i = 1; i < N_LANGUAGES; i++) names[i] = g_language_names[i];
         if (opt_choice("Language", &g_settings.language, names, N_LANGUAGES, 0,
                        "The game's text language, as its own system setting, and the app's menus' too (Auto: the phone's). "
-                       "The game's text changes when the game restarts (Quit -> Title screen, then Play); the menus when "
-                       "the app starts again."))
+                       "The game's text changes when the game restarts (Quit -> Return to start, then Play); the menus "
+                       "when the app starts again."))
             settings_save();
     }
     {   // the spoken voices, apart from the text above (runtime/services/fs.c: Voice/<folder>/ served from the
@@ -1427,7 +1532,7 @@ extern "C" void mods_tab_draw(float scale);  // ui/mods_tab.mm
 static void settings_page(int id, float scale, bool in_game, void (*prelaunch)(float)) {
     switch (id) {
     case -1: prelaunch(scale); break;
-    case 0: tab_display(); break;
+    case 0: tab_display(in_game); break;
     case 1: tab_audio(); break;
     case 8: tab_about(); break;
     case 9: tab_quit(scale, in_game); break;
@@ -1450,9 +1555,6 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     Tab tabs[10];
     int ntabs = 0;
     if (prelaunch) tabs[ntabs++] = {"Prelaunch", -1, true};
-    // ids (test hooks: LARECOMP_MENU_TAB) as in LAS Recomp, whose game-specific tabs (2-7) are gone
-    static const char *names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods", "Multiplayer",
-                                  "Cheats"};
 #ifdef __ANDROID__
     static const int order[] = {0, 1, 8, 10, 11, 12, 9};  // Video, Audio, Controls, Mods (runtime/mods.c), Multiplayer, Cheats, Quit
 #else
@@ -1464,7 +1566,7 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
 #ifdef __ANDROID__
             if (i == 11 && !coop_menu_available()) continue;  // (co-op: 1.9.0 only)
 #endif
-            tabs[ntabs++] = {names[i], i, true};
+            tabs[ntabs++] = {tab_names[i], i, true};
         }
 #ifdef __ANDROID__
     // The BOTW Mobile UI v2.1 frame (design/mobile-menu-v2, ui/ui_theme.h): the Great Plateau art under its gradient
@@ -1633,7 +1735,7 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
             float nw = text_size(F_APP, note).x;
             text(wdl, F_APP, ImVec2(A.x + (W - nw) * 0.5f, foot_y + (foot_h - size(F_APP)) * 0.5f), col::footer_note, note);
         }
-        if (g_tab == 0 || g_tab == 1) {
+        if ((g_tab == 0 && !benchmark_page_shown()) || g_tab == 1) {
             ImVec2 rs = button_size("Restore defaults", B_SUBTLE);
             ImGui::SetCursorScreenPos(ImVec2(B.x - fx - rs.x, by));
             if (button("Restore defaults", B_SUBTLE)) ImGui::OpenPopup("##restore");
@@ -1763,6 +1865,64 @@ void menu_tabs_draw(float scale, ImFont *font, ImFont *font_big, bool in_game, v
     g_font = f0, g_font_big = f1;
 }
 
+// The open menu in the log (#822: "slow while the menu is open", and the log told neither when it was open nor what it cost).
+// Render thread. A line when it opens; then one per page, when the page changes or the menu closes, with the game's frames
+// in it (not the generated ones), the longest gap between two and the CPU time menu_render took.
+#ifndef __APPLE__
+extern "C" bool vk_present_generated(void);  // runtime/nvn/vulkan/device.c
+#endif
+static struct {
+    int page;  // tab_names' index; -1: closed
+    uint64_t from, last, gap, draw, worst;  // (ns)
+    int frames, draws;
+    uint64_t iv_draw, iv_worst;  // since menu_time_take
+    int iv_draws, iv_page;  // (the page last drawn: the menu may have closed since)
+} mt = {-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+static const char *mt_name(int page) { return page >= 0 && page < IM_ARRAYSIZE(tab_names) ? tab_names[page] : "?"; }
+
+static void menu_time_frame(bool open, uint64_t start) {
+    if (!open && mt.page < 0) return;
+    bool generated = false;
+#ifndef __APPLE__
+    generated = vk_present_generated();
+#endif
+    if (!generated && mt.page >= 0) {  // (this frame ends the gap since the one before, also the first one with the menu closed)
+        if (start - mt.last > mt.gap) mt.gap = start - mt.last;
+        mt.last = start;
+        mt.frames++;
+    }
+    int page = open ? g_tab : -1;
+    if (page != mt.page && !generated) {
+        if (mt.page >= 0) {
+            double s = (double)(start - mt.from) / 1e9;
+            LOG("[menu] %s: %.1f s, %d frames, %.1f fps, max %.0fms, its CPU time %.2fms a frame, max %.1fms%s\n", mt_name(mt.page), s,
+                mt.frames, s > 0 ? mt.frames / s : 0, (double)mt.gap / 1e6, mt.draws ? (double)mt.draw / 1e6 / mt.draws : 0,
+                (double)mt.worst / 1e6, open ? "" : "; closed");
+        } else LOG("[menu] open\n");
+        mt.page = page, mt.from = mt.last = start, mt.gap = mt.draw = mt.worst = 0, mt.frames = mt.draws = 0;
+    }
+    if (!open) return;
+    uint64_t t = SDL_GetTicksNS() - start;
+    mt.draw += t, mt.iv_draw += t, mt.draws++, mt.iv_draws++, mt.iv_page = page;
+    if (t > mt.worst) mt.worst = t;
+    if (t > mt.iv_worst) mt.iv_worst = t;
+}
+
+// Render thread: ", menu ..." for the renderer's line every 2 s ("" when the menu wasn't open since the last call)
+extern "C" void menu_time_take(char *out, size_t cap) {
+    out[0] = 0;
+    if (mt.iv_draws) snprintf(out, cap, ", menu %s %.2fms max %.1fms", mt_name(mt.iv_page),
+                               (double)mt.iv_draw / 1e6 / mt.iv_draws, (double)mt.iv_worst / 1e6);
+    mt.iv_draw = mt.iv_worst = 0, mt.iv_draws = 0;
+}
+
+struct MenuTime {  // (menu_render has several ways out)
+    bool open;
+    uint64_t start;
+    ~MenuTime() { menu_time_frame(open, start); }
+};
+
 #ifdef __APPLE__
 void menu_render(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> target) {
     const double tw = target.width, th = target.height;
@@ -1771,6 +1931,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     const double tw = target_w, th = target_h;
 #endif
     bool open = g_open.load();
+    MenuTime timed = {open, SDL_GetTicksNS()};
     // (the game looks for an amiibo - the amiibo rune out: the menu isn't opened by itself, it covered the rune's aiming;
     // a second tap on the power - ui/touch_controls.mm - opens it on the amiibo picker)
     bool kbd = g_kbd.load() == 1;
@@ -1779,7 +1940,12 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 #else
     bool touch = false;
 #endif
-    if (!open && !kbd && !g_settings.show_fps && !touch && !coop_draw_pending()) {
+#ifdef __ANDROID__
+    bool bench = benchmark_running();
+#else
+    bool bench = false;
+#endif
+    if (!open && !kbd && !g_settings.show_fps && !touch && !bench && !coop_draw_pending()) {
         if (g_inited) { pthread_mutex_lock(&q_lock); q_events.clear(); pthread_mutex_unlock(&q_lock); }
         return;
     }
@@ -1886,6 +2052,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     {   // (on top of the game, under the menu: hidden while it is open)
         touch_controls_draw(io.DisplaySize, g_font_big ? g_font_big : ImGui::GetFont());
     }
+    if (bench) benchmark_overlay_draw();
 #endif
     if (!open && !kbd) coop_draw_overlay();  // (the other players' names and map arrows, under the menu)
     if (open) {

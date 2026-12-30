@@ -14,7 +14,7 @@ It is built on the engine of **[LAS Recomp](https://github.com/peiikai/LASRecomp
 > [!WARNING]
 > **Beta.** Tested primarily on one phone (POCO F7 Ultra, Adreno 830, Mesa Turnip driver). Performance and compatibility
 > vary by device; expect bugs, especially on GPUs that have not been tested on physical hardware. See the
-> [0.8.2-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.8.2-beta) and the
+> [0.9.5-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.5-beta) and the
 > [development notes](docs/BOTW-PORT.md) (in Portuguese).
 
 ## Supported platform
@@ -41,6 +41,10 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   Scaling for Windows, not included; put it in `Download/`, `LSFG/` or `Documents/Emulation/bios/`), 2x-4x, in Video. The
   frame generation code is GPL-3.0-or-later, so **an APK built with it is GPL-3.0-or-later as a whole**: see
   [NOTICE.md](NOTICE.md).
+- **S2NFG and S2NSR, optional and experimental (0.9.0):** frame generation from the game's own depth and camera, which
+  needs no `Lossless.dll`, and an upscaler that runs a small network on the phone's NPU (Snapdragon 8 Gen 2, 8 Gen 3,
+  8 Elite and 8 Elite Gen 5 only). Both come from Swap2-Native and are off by default. The release APKs carry Qualcomm's
+  proprietary QNN runtime for the NPU: see [NOTICE.md](NOTICE.md).
 - **0.3.0:** crashes and freezes after 30+ minutes on Mali GPUs, the fast travel's dissolve, stray leaves on the
   ground, the stable's windows and the loading screens in unlocked aspect, a 40 / 45 fps frame rate, even 30 fps on
   60 Hz screens, touch buttons for the arrows and the album, and two Driver compatibility options: the driver's own
@@ -169,9 +173,36 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   Versioned `cache/panvk_cs_hangs.txt` by PanVK driver string so upgrading to newer PanVK (e.g. FristOneRR v4.0.1 /
   Mesa 27.0) automatically clears stale compute-shader blocks instead of skipping working dispatches. Updating from
   0.8.0-beta / 0.8.1-beta does not rebuild the game code.
+- **0.9.0:** S2NFG (Video > Frame generation > Generator) and S2NSR (Video > Upscaler), both new and experimental.
+  Rain and other particles move at full speed again on Turnip (#272, #740). New touch options, all off by
+  default: tap to keep the shield up or keep sprinting, run with the stick, D-pad always shown, a riding layout,
+  controls hidden in cutscenes (#721). Video: grass off, output at 1440p / 810p / 630p, bicubic upscalers, a lowest
+  dynamic resolution, power draw on the overlay. Turnip's extra image copies of 0.8.1 are off by default, about 1.5 ms
+  of GPU a frame less on an Adreno 830 (#805). Mali: safer memory write-backs (#731), fewer lighting windows left out
+  (#607), and a hung driver compile no longer freezes the game. Co-op with a PC on Savage Wind Co-op 0.6.9.1, with chest
+  rupees and small keys shared. Cheat names in Chinese, Japanese, Korean and Russian (#791). Updating from 0.8.x does
+  not rebuild the game code.
+- **0.9.1:** Rain and the Remote Bomb flash move at normal speed on Adreno 750 with Turnip too (#824, #687). The map's
+  opening flash no longer comes back at random moments (#788). Touch: with the D-pad always shown, a finger on the right
+  half of the screen turns the rune wheel. Updating from 0.8.x or 0.9.0-beta does not rebuild the game code.
+- **0.9.2:** Fixes a crash that came with 0.9.0-beta on some phones, mostly when the inventory or the arrow picker opened
+  (#831). Updating from 0.8.x or 0.9.x does not rebuild the game code.
+- **0.9.3:** The start screen prepares the game's shaders before you play, and they take less storage (#852, #861). The
+  shader cache is saved past 64 MB too: before, long games compiled the same shaders at every start (#858). Cheats that
+  change the game's code work in Native mode (#846). On 1.6.0, no more half-screen shadow when looking down at 16:10
+  (#839). At 20 and 30 fps the GPU clock floor no longer spends extra power (#860). Menus in Indonesian (#843).
+  On Adreno, PanVK and Arm's own Mali driver up to r32, parts of Link no longer vanish when he takes a hit.
+  **In Recompiled mode the app asks to build the game code again once**; Native mode doesn't need it.
+- **0.9.4:** The start screen is whole again with **Scaling to the screen** on **Display**: its buttons were outside the
+  screen (#873). Updating from 0.9.3 doesn't build the game code or prepare the shaders again.
+- **0.9.5:** A **Benchmark** in Video measures your phone with your own settings and shows a report (#880). Xclipse GPUs
+  run faster with the RADV driver and have soft sun shadows (#751, #863, by @brLFC). Co-op works with Savage Wind Co-op
+  0.6.0 to 0.7.9 on a PC, not tested with a real PC on 0.7.x yet (#828, #883). Fixed: the gyroscope that stopped while
+  aiming the bow (#877), the picture that froze on Adreno 8xx (#878) and the minimap that moved when you picked a rune
+  (#879). The shaders are prepared again once; the game code isn't built again when you come from 0.9.3 or 0.9.4.
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
-  background can be black on Qualcomm's stock driver; Link may flicker on the first hit in Native Mode; rain falls
-  slower than on the console.
+  background can be black on Qualcomm's stock driver; on Arm's own Mali driver newer than r32 and on Xclipse, parts of
+  Link may vanish for a few seconds the first time he takes a hit.
 
 > [!IMPORTANT]
 > Like LAS Recomp, this project is made almost entirely with AI (Claude, by Anthropic, through Claude Code), directed,
@@ -193,7 +224,7 @@ icons read from your game files. The game's menus keep the classic buttons.
   rune (1.6.0, 1.8.2 and 1.9.0).
 - **Rune fan:** tap power to use the rune; hold it to open a fan of your runes and let go over the one you want.
 - **Gestures:**
-  - **Bow and throw:** hold and drag the same finger to aim (with motion controls on, move the phone instead); its sensitivity is in Controls.
+  - **Bow and throw:** hold and drag the same finger to aim (with motion controls on, move the phone; a quick swipe of the finger aims too, until it rests); its sensitivity is in Controls.
     While you hold them, a ✕ cancels the shot or the throw; with the bow drawn, an arrow button picks the arrows.
   - **Parry:** slide the finger on the held shield.
   - **Magnesis and the camera:** with Magnesis selected, a d-pad cross moves the object; with the camera rune, a − button
@@ -206,6 +237,8 @@ icons read from your game files. The game's menus keep the classic buttons.
   button opens the scope.
 - **Your own layout:** in **Controls**, edit the action layout or the classic one. Drag the buttons, and select one to
   make it bigger or smaller with **−** and **+**.
+- **Keep or share it:** **Files > Settings** exports your settings, button bindings and touch layout as a file, and imports
+  one: everything, or only the touch layout. **Controls > Import touch layout** does it during the game too.
 
 ![Rune fan](docs/images/touch-controls-overhaul-runes.jpg)
 
@@ -228,8 +261,8 @@ icons read from your game files. The game's menus keep the classic buttons.
    and choose **Choose driver** before launching the game.
 
 If you update from a version before 0.6.0-beta, the start screen asks you to build the game code again once.
-Updating to 0.8.0-beta in Recompiled mode asks to build the game code again once (new game-logic fixes); updating from
-0.8.0-beta / 0.8.1-beta to 0.8.2-beta does not rebuild it. Native mode doesn't need it. Coming from 0.6.5-beta, shaders compile again once (the cache is now one per driver), so the first minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
+Updating to 0.8.0-beta or to 0.9.3-beta in Recompiled mode asks to build the game code again once (new game-logic
+fixes). Native mode doesn't need it. Coming from 0.6.5-beta, shaders compile again once (the cache is now one per driver), so the first minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
 your phone, GPU, driver, game version and a log from **Settings > Files > Save a log file**.
 
 ## Co-op (experimental)
@@ -277,8 +310,8 @@ everyone in the room, PCs included. It goes up when someone joins, keeping the d
 back down until the room ends.
 
 **With a PC:** up to four players on the same Wi-Fi, using game version 1.9.0 on every device. On PC, use
-[Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.1-beta.1 with
-[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.6.9.1 (0.6.0 to 0.6.9 also connect; 0.5.8.2 and older no longer do).
+[Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.3-beta.1 with
+[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.7.9 (0.6.0 to 0.7.8 also connect, each with the Savage Wind version it asks for; 0.5.8.2 and older no longer do).
 
 1. **Phone hosts:** load a save, go to **Settings > Multiplayer > Create room**, then enter the displayed address and
    room code in the PC's Co-op menu. Leave the field blank to generate a code. Phones can join from the room list or
@@ -319,6 +352,9 @@ The app has two flavors: `standard` (`com.botwrecomp.android`) and `antutu` (`co
 `~/.botwrecompandroid/keystore.properties`: `app/build/outputs/apk/standard/release/app-standard-release.apk` as
 `BOTWRecompAndroid-<version>.apk` and `app/build/outputs/apk/antutu/release/app-antutu-release.apk` as
 `BOTWRecompAndroid-<version>-antutu.apk`. The notes say the `-antutu` one can't be installed next to the real AnTuTu.
+S2NSR needs two things that are never in this repository: `-PbotwQnn=<Qualcomm AI Engine Direct SDK folder>` puts Qualcomm's
+runtime and the NPU helper in the APK, and `-PbotwS2nsr=<s2nsr.ndsw>` the network trained on the game. Without them the app
+builds and runs the same, without S2NSR.
 
 ## Support the project
 

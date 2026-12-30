@@ -3,8 +3,14 @@
 // the performance overlay's items (Settings.overlay_items, ui/perf_overlay.mm). OVERLAY_LOW1 (the 1% low) is off by
 // default: outside OVERLAY_ALL, so a saved overlay_items = 63 keeps it off too
 enum { OVERLAY_FPS = 1, OVERLAY_THROTTLE = 2, OVERLAY_GPU = 4, OVERLAY_CPU = 8, OVERLAY_BATTERY = 16, OVERLAY_MEMORY = 32,
-       OVERLAY_ALL = 63, OVERLAY_LOW1 = 64 };
+       OVERLAY_ALL = 63, OVERLAY_LOW1 = 64, OVERLAY_POWER = 128 /* the battery's watts: off by default too */ };
 #include <stdbool.h>
+#include <stddef.h>
+
+// Settings.out_lines: the choices besides Auto and the screen's own
+static inline bool out_lines_ok(int n) {
+    return n == 1440 || n == 1080 || n == 900 || n == 810 || n == 720 || n == 630 || n == 540;
+}
 
 #include "platform.h"  // (PLAT_TOUCH below: the same struct in every compile unit, tests included)
 
@@ -13,7 +19,9 @@ enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25
 // (11 was 67% of the display: larecomp.ini "67%" now loads as RES_Q75)
 enum { OUT_AUTO = -1 };  // (Settings.out_lines)
 enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /* AMD FSR 1 */,
-       UPSCALE_SGSR1 = 3 /* Vulkan: Snapdragon Game Super Resolution 1 */ };
+       UPSCALE_SGSR1 = 3 /* Vulkan: Snapdragon Game Super Resolution 1 */, UPSCALE_BICUBIC = 4,
+       UPSCALE_BICUBIC_SHARP = 5 /* bicubic, then FSR 1's sharpening */,
+       UPSCALE_S2NSR = 6 /* Android: Swap2 Neural Super Resolution, on a Snapdragon's NPU */ };
 #ifdef __APPLE__
 #define UPSCALE_SHARP UPSCALE_METALFX  // each OS's non-bilinear upscaler (the default)
 #else
@@ -22,6 +30,7 @@ enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /
 // Settings.scale_filter: how the GPU resizes the final image to the window (nvn/vulkan/exec.c vk_present_draw). The
 // values are stable (the ini keeps their names: settings.c); bilinear, 0, is what the present always did.
 enum { SCALE_FILTER_BILINEAR = 0, SCALE_FILTER_NEAREST = 1, SCALE_FILTER_BICUBIC = 2, SCALE_FILTER_FSR1 = 3 };
+enum { FG_LSFG = 0, FG_S2NFG = 1 };  // Settings.fg_engine: who makes the frames (vulkan/lsfg; vulkan/s2nfg.c)
 enum { AA_OFF = 0, AA_SMAA = 1, AA_FXAA = 2 };
 // System language served to the game (runtime/services/am.c GetDesiredLanguage, services/hid_set.c GetLanguageCode):
 // the game picks its text language from it, as it would from the Switch's own system setting. LANG_AUTO follows the
@@ -36,10 +45,11 @@ typedef struct {
     int aspect;          // ASPECT_*: unlocked = fill the window (wider/taller views), original = 16:9 with bars
     bool center_world_map;  // use the original map proportions on narrow landscape screens in Unlocked mode
     bool fullscreen;
+    int dyn_min;         // Internal resolution Dynamic: never below this share of the display, % (50..100; nvn/output_scale.c)
     int res_mode;        // RES_MATCH, 1..4 (N x the Switch's docked 900p scene), RES_DYNAMIC, RES_Q75/50/25 (share of the display)
     int upscaler;        // UPSCALE_*: how a lower internal resolution reaches the window (MetalFX: macOS, FSR 1: Windows)
     int out_lines;       // Output resolution: the final image (scene + HUD) at most this many lines, scaled up to the
-                         // screen at the end (0: the screen's own; 1080 / 900 / 720 / 540; OUT_AUTO: 1080 on taller
+                         // screen at the end (0: the screen's own; 1440 ... 540, settings.c out_lines_ok; OUT_AUTO: 1080 on taller
                          // screens, Android's default) - nvn/output_scale.c
     bool out_display;    // Android: Output resolution's image scaled up to the screen by the display (the window images
                          // at its size, the compositor scaling them) instead of the GPU's last pass - nvn/vulkan/device.c
@@ -53,6 +63,7 @@ typedef struct {
     // 1.9.0's / 1.8.2's programs, SavageWind's): the bloom's glow, the distance blur, the ambient occlusion, the light
     // lamps / torches / fires cast around them, the light shafts. Off: less GPU work - for GPU-bound phones (Mali)
     bool bloom, depth_of_field, ambient_occlusion, local_lights, light_shafts;
+    bool grass;          // the field's grass drawn (off: its draws skipped, vulkan/exec.c)
     float volume;        // master volume, 1 = 100%
     int music_volume;    // percent of the game's music group volume at boot
     int effects_volume;  // percent of the game's effects group volume at boot
@@ -64,12 +75,14 @@ typedef struct {
     int pad_gyro_axes;    // a controller's gyroscope axis order: 0 as reported, 1 y,x,z, 2 z,y,x, 3 x,z,y (hle/motion.c, #511)
     int pad_gyro_axes_rev; // 2: post-Nintendo-Android normalization (untagged non-zero swaps from 0.4.12 migrate to 0)
     bool lsfg; int lsfg_mult, lsfg_flow;  // frame generation (vulkan/lsfg): on, frames per game frame 2..4, motion resolution % (0: the game's)
+    int fg_engine;        // FG_*: lsfg turns either on; S2NFG always shows 2 frames for one of the game's
     bool motion_flat;     // the phone's sensors as the Switch's screen in handheld mode, not a flat controller (hle/motion.c)
     // Frame pacing and controllers: the same on every target with a display and a gamepad.
     bool event_fps_unlock;  // in-game cutscenes and talks at the chosen frame rate, not 30 (hle/framepace.c)
-    int fps_mode;         // 0: the game's own choice (30 / 60, the frame pacer), 1: 30 fps, 2: 60 fps, 3: 20 fps, 4: 45 fps
-                          // (what runs: fps_mode_now - 30 while the device is too hot, thermal_cap)
-    bool thermal_cap;     // 60 (or 40 / 45) fps drop to 30 while the platform reports overheating (hle/framepace.c)
+    int fps_mode;         // 0: the game's own choice (30 / 60, the frame pacer), 1: 30 fps, 2: 60 fps, 3: 20 fps, 4: 45 fps,
+                          // 5: 120 fps (what runs: fps_mode_now - 30 while the device is too hot, thermal_cap; 60 where
+                          // 120 can't run: hle/framepace.c framepace_120_ok)
+    bool thermal_cap;     // 60 (or 40 / 45, 120) fps drop to 30 while the platform reports overheating (hle/framepace.c)
     int gpu_floor;        // Android, Turnip on an Adreno: the GPU clock floor held through KGSL (vulkan/gpu_floor.c): 0 off, 1 on, 2 auto (only while frames miss their deadline)
     float stick_deadzone;  // a controller's sticks: a round dead zone (share of the travel, 0-0.4), rescaled past it
                            // (hle/input.c): worn sticks that drift. 0: the game's own only
@@ -105,7 +118,7 @@ typedef struct {
     int inplace_reads;    // Turnip (Automatic on 8xx) and Mali (Automatic on, #549): draws sample targets they write as they are (vulkan/exec.c resolve_feedback); off: copies
     int turnip_lrz;       // Turnip's low-resolution Z; off: TU_DEBUG=nolrz before the driver loads (vulkan/device.c)
     int present_fifo;     // the swapchain's present mode: 1 FIFO (each image waits for the screen), 0 MAILBOX; -1
-                          // Automatic: FIFO on Adreno 7xx (#367: the picture froze with MAILBOX while the game ran on),
+                          // Automatic: FIFO on Adreno 7xx and 8xx (#367: the picture froze with MAILBOX while the game ran on),
                           // MAILBOX elsewhere (vulkan/device.c present_mode; LARECOMP_VK_PRESENT over it)
     int depth16;          // the game's 16-bit depth (NVN D16: its shadow maps) as: 0 D16, 1 D32, 2 D24; -1 Automatic (D32 on
                           // Huawei Maleoon, whose driver rejected D16 views - #301 - else D16). Read when the game starts;
@@ -129,6 +142,11 @@ typedef struct {
     float touch_aim_sens;  // the icon layout's bow / throw drag: how fast it turns the aim (1: the default)
     bool touch_minimap_top;  // the minimap group up at the top while the touch controls are up (#254: off keeps it in place)
     bool touch_talk;       // the icon layout gives way to a talk: only the stick, A and B (false: all its controls stay)
+    // Asked for on Discord and in #721 (ui/touch_controls.mm hold_frame), all off by default: the shield / lock-on (ZL) and
+    // the sprint (B) kept held by a tap until the next one; the left stick pushed well past its edge sprints, and let go
+    // there, pushed up, Link keeps running; the d-pad always in the icon layout; no controls while a cutscene plays;
+    // A in the attack's place while riding
+    bool touch_lock_toggle, touch_run_toggle, touch_auto_run, touch_dpad, touch_hide_events, touch_ride;
     float touch_scale, touch_opacity;
     // FPS-style touch play (ui/touch_controls.mm): the camera by dragging a finger (its speed tilts the right stick)
     // instead of holding a stick, at touch_drag_sens; the sticks drawn only while a finger holds them; each stick's
@@ -178,6 +196,19 @@ bool framepace_120_ok(void);
 void framepace_thermal_sample(int thermal, float headroom);  // (once a second, from the activity: platform/android.c)
 void settings_load(void);
 void settings_save(void);
+#ifdef __ANDROID__
+// Export / import (settings.c): the classes of the ini's keys, and results
+enum { SETTINGS_LAYOUT, SETTINGS_SHARED, SETTINGS_KEPT };
+enum { SETTINGS_IO_OK, SETTINGS_IO_NOT_OURS, SETTINGS_IO_TOO_BIG, SETTINGS_IO_READ, SETTINGS_IO_WRITE };
+#define SETTINGS_IMPORT_MAX (64 * 1024)
+int settings_key_class(const char *key);
+char *settings_export_text(size_t *n);
+int settings_import_check(const char *text, size_t n);
+// layout_only: the touch buttons alone. A copy of the settings before is kept first (settings_undo_import)
+int settings_import(const char *text, size_t n, bool layout_only);
+bool settings_undo_available(void);
+int settings_undo_import(void);
+#endif
 bool settings_migrate_pad_gyro_axes(int *out_prev);
 void settings_set_pad_gyro_axes(int val);
 // The menu's RESTORE DEFAULTS: the Video and Audio options back to the defaults (the language, the controls, the touch
